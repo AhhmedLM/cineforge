@@ -1,0 +1,96 @@
+duration: 2.5
+bg_clean: demo_assets/bg_clean.png
+master: demo_assets/master.png
+bg_horizon_y: 0.62
+width: 1920
+height: 1080
+fps: 24
+crf: 15
+workers: 2
+
+characters:
+  - name: hero
+    char_rgba: demo_assets/char_rgba.png
+    z_depth: 0.50
+    rig: demo_assets/rig.json
+    pose_depth_map: demo_assets/pose_depth.png
+    pose_normal_map: demo_assets/pose_normal.png
+    visemes:
+      half: demo_assets/mouth_half.png
+      round: demo_assets/mouth_round.png
+      open: demo_assets/mouth_open.png
+    eyes_closed: demo_assets/eyes_closed.png
+    audio: demo_assets/dialogue.wav
+    lead_in: 0.22
+    motion:
+      beat2_t: 1.15
+      beat2_dur: 0.70
+      beat_ease: ease_in_out
+      torso_a0: -0.6
+      torso_delta: -2.0
+      r_shoulder_a0: 4.0
+      r_shoulder_delta: -16.0
+      r_elbow_a0: -4.0
+      r_elbow_delta: -12.0
+      l_shoulder_a0: 1.5
+      l_shoulder_delta: 3.0
+      head_a0: -2.0
+      head_delta: 5.5
+      blinks: [0.95, 2.05]
+    mesh_deform:
+      enabled: true
+      sway_px: 3.5
+
+props:
+  - name: foreground_arch
+    image: demo_assets/fg_prop.png
+    z_depth: 0.25
+    opacity: 0.92
+
+camera_motion:
+  z0: 1.02
+  z1: 1.09
+  c0: [0.50, 0.50]
+  c1: [0.515, 0.49]
+  ease: cinematic_push
+  parallax: 0.40
+
+lights:
+  - kind: ambient
+    color_kelvin: 6800
+    intensity: 0.44
+  - kind: directional
+    color_kelvin: 3600
+    intensity: 0.85
+    direction: [0.55, 0.65, 0.55]
+    cast_shadow: true
+    shadow_opacity: 0.36
+  - kind: point
+    color_kelvin: 2100
+    intensity: 0.75
+    position: [0.28, 0.58, 0.55]
+    radius: 0.70
+    flicker_amp: 0.14
+    flicker_hz: 6.2
+    volumetric: 0.28
+  - kind: rim
+    color_kelvin: 3900
+    intensity: 0.62
+    direction: [-0.75, 0.35, 0.25]
+    rim_power: 2.5
+    rim_preserve_lines: true
+
+color_grade:
+  preset: desert_warm
+  halation_strength: 0.14
+  grain_strength: 0.018
+
+lens:
+  vignette_strength: 0.15
+  handheld_amp_px: 2.2
+  breathing_amp: 0.003
+
+audio:
+  ambience_kind: desert_wind
+  ambience_gain: 0.95
+  target_lufs: -16.0

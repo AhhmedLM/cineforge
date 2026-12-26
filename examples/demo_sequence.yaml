@@ -1,0 +1,17 @@
+target_lufs: -16.0
+crf: 15
+fps: 24
+width: 1920
+height: 1080
+
+shots:
+  - video: output/demo_shot.mp4
+    transition: cut
+  - video: output/demo_shot.mp4
+    transition: crossfade
+    transition_dur: 0.45
+
+ambience_spans:
+  - start: 0.0
+    end: 5.0
+    kind: desert_wind

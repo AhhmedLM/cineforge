@@ -1,0 +1,32 @@
+camera:
+  preset: medium
+  width: 1920
+  height: 1080
+
+characters:
+  - name: hero
+    preset: talking_expressive
+    proportions: heroic
+    position: [-0.36, 0.0, 0.0]
+    rotation_deg: [0.0, 14.0, 0.0]
+    joint_rotations:
+      head: [-3.0, 10.0, 2.0]
+    ik_targets:
+      r_wrist:
+        target: [-0.72, 1.32, 0.42]
+
+  - name: companion
+    preset: standing_hero
+    proportions: adult
+    position: [0.54, 0.0, -0.35]
+    rotation_deg: [0.0, -24.0, 0.0]
+
+key_light_dir: [0.55, 0.72, 0.62]
+show_ground_grid: true
+outputs:
+  - mannequin
+  - openpose
+  - depth
+  - normal
+  - silhouette
+  - rig_json
