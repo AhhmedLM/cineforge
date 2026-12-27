@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cineforge"
-version = "8.0.0"
-description = "Headless AI-native 2D/2.5D/3D cinema engine with 3D Pose Studio, Rig-Driven Pose Deduplication, HingedPlane 3D Lighting, and Filmic Mastering."
+version = "8.1.0"
+description = "Headless AI-native 2D/2.5D/3D cinema engine with 3D Pose Studio, Rig-Driven Pose Deduplication, HingedPlane 3D Lighting, Filmic Mastering, and pluggable SoniForge audio integration."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -24,6 +24,7 @@ keywords = [
     "headless-video",
     "color-grading",
     "ffmpeg",
+    "soniforge",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -44,6 +45,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+audio = [
+    "soniforge>=1.0.0",
+]
 gpu = [
     "moderngl>=5.8.0",
 ]

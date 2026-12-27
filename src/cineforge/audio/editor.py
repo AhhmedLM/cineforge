@@ -179,20 +179,53 @@ def assemble_sequence(
             v_label, a_label = cur_v, cur_a
             total_dur = cur_dur
 
-        # Optional sequence-wide ambience overlay
-        if seq_cfg.ambience_spans:
+        # Optional sequence-wide ambience or SoniForge soundscape/master overlay
+        extra_idx = n_clips
+        if seq_cfg.audio_master_manifest:
+            from .soniforge_bridge import render_sequence_master_via_soniforge
+
+            sf_master_wav = render_sequence_master_via_soniforge(
+                seq_cfg.audio_master_manifest,
+                tmp / "seq_soniforge_master.wav",
+                sr=44100,
+                channels=int(seq_cfg.channels),
+            )
+            cmd_pre.extend(["-i", str(sf_master_wav)])
+            filter_parts.append(
+                f"[{extra_idx}:a]aresample=44100,aformat=channel_layouts={ch_layout}[sf_master]"
+            )
+            a_label = "[sf_master]"
+            extra_idx += 1
+        elif seq_cfg.soundscape_spans:
+            from .soniforge_bridge import render_sequence_soundscapes_via_soniforge
+
+            sc_wav = render_sequence_soundscapes_via_soniforge(
+                total_dur,
+                seq_cfg.soundscape_spans,
+                tmp / "seq_soundscape.wav",
+                sr=44100,
+                channels=int(seq_cfg.channels),
+            )
+            cmd_pre.extend(["-i", str(sc_wav)])
+            filter_parts.append(
+                f"[{extra_idx}:a]aresample=44100,aformat=channel_layouts={ch_layout}[sc_fmt];"
+                f"{a_label}[sc_fmt]amix=inputs=2:duration=first:dropout_transition=0.2[a_sc_mixed]"
+            )
+            a_label = "[a_sc_mixed]"
+            extra_idx += 1
+        elif seq_cfg.ambience_spans:
             spans = [
                 (float(s["start"]), float(s["end"]), str(s["kind"]))
                 for s in seq_cfg.ambience_spans
             ]
             amb_wav = generate_ambience_wav(total_dur, spans, tmp / "seq_ambience.wav", sr=44100)
-            amb_idx = n_clips
             cmd_pre.extend(["-i", str(amb_wav)])
             filter_parts.append(
-                f"[{amb_idx}:a]aresample=44100,aformat=channel_layouts={ch_layout}[amb_fmt];"
+                f"[{extra_idx}:a]aresample=44100,aformat=channel_layouts={ch_layout}[amb_fmt];"
                 f"{a_label}[amb_fmt]amix=inputs=2:duration=first:dropout_transition=0.2[a_mixed]"
             )
             a_label = "[a_mixed]"
+            extra_idx += 1
 
         # For true 2-pass linear loudnorm, render pre-master audio WAV when loudnorm_mode == two_pass
         loud_filter: str | None

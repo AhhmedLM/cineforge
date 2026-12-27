@@ -290,10 +290,21 @@ def mix_audio_tracks(
     """
     Mix character dialogues, extra dialogue tracks, SFX tracks, Foley event tracks, and organic
     ambience with smooth sidechain ducking, optional soft-knee compression, stereo panning,
-    and strict NaN/Inf safety guards.
+    optional pluggable SoniForge delegation, and strict NaN/Inf safety guards.
 
     Returns float32 mono (N,) or stereo (N, 2) mix array, or None if no audio is configured.
     """
+    from .soniforge_bridge import render_audio_via_soniforge, uses_soniforge_features
+
+    if uses_soniforge_features(audio_cfg):
+        return render_audio_via_soniforge(
+            duration=duration,
+            audio_cfg=audio_cfg,
+            character_dialogues=character_dialogues,
+            out_wav=out_wav,
+            diagnostics_out=diagnostics_out,
+        )
+
     sr = int(audio_cfg.sample_rate)
     channels = 2 if int(audio_cfg.channels) >= 2 else 1
     n = max(1, int(round(duration * sr)))

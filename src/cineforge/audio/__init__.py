@@ -12,6 +12,13 @@ from .mixer import (
     mux_video_and_audio,
     write_wav_pcm16,
 )
+from .soniforge_bridge import (
+    get_soniforge_presets,
+    get_soniforge_version,
+    is_soniforge_available,
+    spot_cineforge_audio,
+    uses_soniforge_features,
+)
 
 __all__ = [
     "AMBIENCE_PRESETS",
@@ -22,9 +29,14 @@ __all__ = [
     "assemble_sequence",
     "assert_finite_audio",
     "generate_ambience_wav",
+    "get_soniforge_presets",
+    "get_soniforge_version",
+    "is_soniforge_available",
     "load_wav_mono",
     "mix_audio_tracks",
     "mux_video_and_audio",
+    "spot_cineforge_audio",
     "synthesize_ambience_array",
+    "uses_soniforge_features",
     "write_wav_pcm16",
 ]

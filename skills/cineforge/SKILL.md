@@ -280,9 +280,16 @@ Use Workflow A **ONLY** when characters remain planted in one spot (dialogue, re
    - Use `props[].hinged:` (`mode: quad_morph | hinge_3d`, `start_quad`, `end_quad`, `edge_thickness_px`, `edge_texture`, `keyframes.progress` or `keyframes.angle_deg`) for doors/windows/gates.
    - Link light via `sweep_anchor: "<door_prop>.far_edge"` + `sweep_side: left|right` (ONE continuous portal mask — never split mid-swing!).
    - Enable velocity-driven `motion_blur: {enabled: true, shutter_angle: 180, min_speed_px: 6.0}` on fast slams.
-4. **Audio, Foley & Dynamics**:
+4. **Audio, Foley, SoniForge Pairing & Dynamics**:
    - `1920x1080 @ 24fps H.264 CRF 15 yuv420p +faststart`; `AAC 192k` mastered to `-16 LUFS` via `loudnorm_mode: two_pass`.
-   - Use real Foley samples (`foley_events:`), organic `ambience_kind`, optional `soft_knee_compressor`, never synthetic sine beeps.
+   - **Recommended Sibling Engine — [SoniForge](https://github.com/AhhmedLM/soniforge)** (`pip install cineforge[audio]`):
+     - Auto-spot frame-accurate footsteps from `pose_map.json` (`feet_contact` rising edges + velocity gait + screen-X stereo pan) and `HingedPlane` door creaks/slams via:
+       ```bash
+       cineforge audio-spot shot.yaml --out work/audio_manifest.yaml --surface concrete --room alley_slapback --soundscape night_city
+       ```
+     - Link `audio.soniforge_manifest: work/audio_manifest.yaml` OR use inline `audio.soundscape`, `audio.room_preset`, `audio.voice_fx`, and procedural `foley_events[].sfx` / `sfx_tracks[].sfx` (with Round-Robin `variation:` indices) directly inside `shot.yaml` (and `soundscape_spans:` in `sequence.yaml`).
+     - Validate with `soniforge validate work/audio_manifest.yaml --strict` and inspect `audio_qa_sheet.png` (`soniforge qa out/shot_01.mp4 --out-dir out/shot_01_audio_qa`).
+   - When running standalone without SoniForge: use real Foley WAV samples (`foley_events:`), organic `ambience_kind`, optional `soft_knee_compressor`, never synthetic sine beeps.
 
 ---
 
@@ -293,7 +300,7 @@ Use Workflow A **ONLY** when characters remain planted in one spot (dialogue, re
 - **`ease` on keyframe `i` governs the OUTGOING segment `[t_i -> t_{i+1}]`** (never put `ease` on the final keyframe!).
 - **Discover everything programmatically (zero guessing!)**:
   ```bash
-  cineforge presets              # lists pose_presets, locomotion_cycles, camera_presets, color_presets, easing_presets, etc.
+  cineforge presets              # lists pose_presets, locomotion_cycles, camera_presets, color_presets, easing_presets, & SoniForge presets if installed
   cineforge schema shot          # pose | shot | sequence | pose_map
   ```
 - **SDK Parameter Trap**: `color_pipe.process(bgr, frame_index=i, t=t)` uses `frame_index` (NEVER `frame_idx`). `write_wav_pcm16(...)` strictly rejects `NaN`/`Inf`.
@@ -306,5 +313,5 @@ Before responding to the user with the final deliverable, verify and state these
 - [ ] **No Lazy Shortcuts**: Every running/walking/action character used Workflow B (`pose_map`) with **>= 8 unique poses** (NEVER static-cutout sliding, NEVER 2 or 4 poses!).
 - [ ] **Pixel-Locked Grounding**: `ground_y` was measured from `bg_clean.png`, passed to `sprite-align --ground-y --bg`, `max_grounded_drift_px <= 3.5px`, and grounded characters match `bg_z_depth` (or `parallax: 0.0`).
 - [ ] **Strict Preflight Passed**: `cineforge validate <manifest> --strict` exited with code **`0`** (`status: "pass"`, zero warnings).
-- [ ] **Visual QA Inspected**: Visually inspected `animatic_qa/contact_sheet.png`, `pose_strip_qa.png`, `ground_check_overlay.png`, and final `contact_sheet.png` (`qa_report.json` → `status == "pass"`, `light_direction_check.consistent == true`, clean `audio_metrics`).
+- [ ] **Visual & Audio QA Inspected**: Visually inspected `animatic_qa/contact_sheet.png`, `pose_strip_qa.png`, `ground_check_overlay.png`, final `contact_sheet.png` (`qa_report.json` → `status == "pass"`, `light_direction_check.consistent == true`, clean `audio_metrics`), AND (when using SoniForge) `audio_qa_sheet.png`.
 - [ ] **Large Project Variety (if multi-shot)**: `director_bible.md` created, shot durations varied intentionally (NO uniform 3s slabs), no duplicate consecutive framing/zoom, assembled with `color_lock` + `loudnorm_mode: two_pass`.
