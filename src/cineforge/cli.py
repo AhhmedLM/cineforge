@@ -17,8 +17,12 @@ from .core.config import (
     parse_sequence_config,
     parse_shot_config,
 )
-from .core.types import CineForgeError
+from .core.image_io import save_image
+from .core.types import CineForgeError, ValidationError
 from .core.validator import export_json_schema, validate_manifest
+from .framegen.config import FRAMEGEN_PRESETS, FrameGenConfig
+from .framegen.rig_flow import interpolate_bgr_pair, interpolate_rgba_pair
+from .framegen.video import interpolate_video
 from .pipeline import render_shot
 from .pose3d.dedup import run_pose_dedup
 from .pose3d.presets import POSE_PRESETS
@@ -48,11 +52,15 @@ def _cmd_pose_dedup(args: argparse.Namespace) -> int:
     mpath = Path(args.manifest)
     data = load_manifest(mpath)
     cfg = parse_pose_scene(data)
+    fg_flag: bool | None = True if args.framegen else (False if args.no_framegen else None)
     res = run_pose_dedup(
         cfg,
         out_dir=args.out_dir,
         threshold=args.threshold,
         fps_sample=args.fps_sample,
+        framegen=fg_flag,
+        framegen_preset=args.framegen_preset,
+        max_inbetween_gap=args.max_inbetween_gap,
     )
     payload = {
         "status": "ok",
@@ -60,10 +68,100 @@ def _cmd_pose_dedup(args: argparse.Namespace) -> int:
         "pose_map": res.pose_map_path,
         "prompts": res.prompts_path,
         "unique_pose_counts": res.unique_pose_counts,
+        "baseline_pose_counts": res.baseline_pose_counts,
+        "framegen_enabled": res.framegen_enabled,
+        "inbetween_frame_counts": res.inbetween_frame_counts,
         "sampled_frames": res.sampled_frames,
         "total_video_frames": res.total_video_frames,
     }
     print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_framegen(args: argparse.Namespace) -> int:
+    import cv2
+
+    fg_cfg = FrameGenConfig.from_dict({"enabled": True, "preset": args.preset})
+
+    if args.video:
+        if not args.out:
+            raise ValidationError("Video framegen requires --out <output.mp4>")
+        vres = interpolate_video(
+            args.video,
+            args.out,
+            target_fps=args.target_fps,
+            slowmo=args.slowmo,
+            config=fg_cfg,
+            cut_threshold=args.cut_threshold,
+            crf=args.crf,
+            preset=args.enc_preset,
+        )
+        print(json.dumps({"status": "ok", **asdict(vres)}, indent=2, ensure_ascii=False))
+        return 0
+
+    if not args.a or not args.b:
+        raise ValidationError("Specify either --video <in.mp4> --out <out.mp4> OR --a <img_a> --b <img_b> --out-dir <dir>")
+    if not args.out_dir:
+        raise ValidationError("Image-pair framegen requires --out-dir <directory>")
+    steps = max(1, int(args.steps))
+
+    img_a = cv2.imread(str(args.a), cv2.IMREAD_UNCHANGED)
+    img_b = cv2.imread(str(args.b), cv2.IMREAD_UNCHANGED)
+    if img_a is None or img_b is None:
+        raise ValidationError(f"Failed to read input images: {args.a!r}, {args.b!r}")
+    if img_a.shape[:2] != img_b.shape[:2]:
+        img_b = cv2.resize(img_b, (img_a.shape[1], img_a.shape[0]), interpolation=cv2.INTER_CUBIC)
+
+    joints_a = None
+    joints_b = None
+    if args.pose_map and args.pose_a and args.pose_b:
+        pm = load_manifest(args.pose_map)
+        for cdata in (pm.get("characters") or {}).values():
+            up = cdata.get("unique_poses") or {}
+            if args.pose_a in up and args.pose_b in up:
+                joints_a = up[args.pose_a].get("aligned_joints_2d") or up[args.pose_a].get("joints_2d")
+                joints_b = up[args.pose_b].get("aligned_joints_2d") or up[args.pose_b].get("joints_2d")
+                break
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    is_rgba = img_a.ndim == 3 and img_a.shape[2] == 4 and img_b.ndim == 3 and img_b.shape[2] == 4
+    saved: list[dict[str, object]] = []
+    for k in range(1, steps + 1):
+        t_val = k / float(steps + 1)
+        out_file = out_dir / f"inbetween_{k:03d}.png"
+        if is_rgba:
+            ires = interpolate_rgba_pair(img_a, img_b, t_val, joints_a=joints_a, joints_b=joints_b, config=fg_cfg)
+            save_image(out_file, ires.rgba)
+            saved.append(
+                {
+                    "path": str(out_file),
+                    "t": round(t_val, 4),
+                    "used_skeleton_warp": ires.used_skeleton_warp,
+                    "mean_flow_px": ires.mean_flow_px,
+                    "occlusion_ratio": ires.occlusion_ratio,
+                }
+            )
+        else:
+            bgr_a = img_a[:, :, :3] if img_a.ndim == 3 else cv2.cvtColor(img_a, cv2.COLOR_GRAY2BGR)
+            bgr_b = img_b[:, :, :3] if img_b.ndim == 3 else cv2.cvtColor(img_b, cv2.COLOR_GRAY2BGR)
+            mid = interpolate_bgr_pair(bgr_a, bgr_b, t_val, config=fg_cfg)
+            save_image(out_file, mid)
+            saved.append({"path": str(out_file), "t": round(t_val, 4)})
+
+    print(
+        json.dumps(
+            {
+                "status": "ok",
+                "mode": "rgba_pair" if is_rgba else "bgr_pair",
+                "preset": args.preset,
+                "steps": steps,
+                "outputs": saved,
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
     return 0
 
 
@@ -145,6 +243,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
         "resolution": [res.width, res.height],
         "fps": res.fps,
         "has_audio": res.has_audio,
+        "framegen_synthesized_frames": res.framegen_synthesized_frames,
         "audio_diagnostics": asdict(res.audio_diagnostics) if res.audio_diagnostics else None,
         "qa_status": res.qa_report.status if res.qa_report else None,
         "contact_sheet": res.qa_report.contact_sheet_path if res.qa_report else None,
@@ -301,6 +400,8 @@ def _cmd_presets(args: argparse.Namespace) -> int:
                 "contact_socket_modes": ["off", "x_only", "rigid_2d", "tps_micro_reach"],
                 "ground_lock_modes": ["pin", "clamp", "off"],
                 "loudnorm_modes": ["two_pass", "single_pass", "off"],
+                "framegen_presets": sorted(FRAMEGEN_PRESETS),
+                "framegen_cadences": ["auto", "ones", "twos"],
             },
             indent=2,
         )
@@ -326,7 +427,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_dedup.add_argument("--out-dir", "-o", required=True, help="Output directory for unique_poses/, prompts.json & pose_map.json")
     p_dedup.add_argument("--threshold", type=float, default=0.14, help="Pose distance deduplication threshold (default: 0.14)")
     p_dedup.add_argument("--fps-sample", type=int, default=None, help="Override sampling rate (default: manifest fps_sample=12)")
+    p_dedup.add_argument("--framegen", action="store_true", help="Enable Douglas-Peucker key-pose reduction for algorithmic RigFlow FrameGen (~40-55% fewer generated PNGs)")
+    p_dedup.add_argument("--no-framegen", action="store_true", help="Disable key-pose reduction even if enabled in manifest")
+    p_dedup.add_argument("--framegen-preset", choices=sorted(FRAMEGEN_PRESETS), default=None, help="Algorithmic FrameGen keyframe reduction preset (default: balanced)")
+    p_dedup.add_argument("--max-inbetween-gap", type=int, default=None, help="Maximum consecutive inbetween samples between key poses")
     p_dedup.set_defaults(func=_cmd_pose_dedup)
+
+    p_fg = sub.add_parser("framegen", help="Pure-algorithmic Frame Generation (RigFlow TPS + DIS Optical Flow) for RGBA sprite pairs or MP4 videos (12->24fps / slow-motion)")
+    p_fg.add_argument("--a", default=None, help="First image path (RGBA or BGR) for pair inbetweening")
+    p_fg.add_argument("--b", default=None, help="Second image path (RGBA or BGR) for pair inbetweening")
+    p_fg.add_argument("--out-dir", "-d", default=None, help="Output directory for synthesized inbetween PNGs (pair mode)")
+    p_fg.add_argument("--steps", type=int, default=1, help="Number of intermediate frames to generate between --a and --b (default: 1)")
+    p_fg.add_argument("--pose-map", default=None, help="Optional pose_map.json for skeleton-guided TPS alignment in pair mode")
+    p_fg.add_argument("--pose-a", default=None, help="Pose ID in --pose-map corresponding to --a")
+    p_fg.add_argument("--pose-b", default=None, help="Pose ID in --pose-map corresponding to --b")
+    p_fg.add_argument("--video", default=None, help="Input MP4 path for algorithmic video interpolation (12->24fps / slow-motion)")
+    p_fg.add_argument("--out", "-o", default=None, help="Output MP4 path (video mode)")
+    p_fg.add_argument("--target-fps", type=float, default=None, help="Target output FPS for video mode (e.g. 24)")
+    p_fg.add_argument("--slowmo", type=float, default=1.0, help="Slow-motion time stretch factor for video mode (default: 1.0)")
+    p_fg.add_argument("--preset", choices=sorted(FRAMEGEN_PRESETS), default="balanced", help="Algorithmic quality preset (default: balanced)")
+    p_fg.add_argument("--cut-threshold", type=float, default=0.36, help="Scene-cut detection sensitivity for video mode (default: 0.36)")
+    p_fg.add_argument("--crf", type=int, default=15, help="H.264 CRF quality for video mode (default: 15)")
+    p_fg.add_argument("--enc-preset", default="medium", help="FFmpeg x264 encoding preset (default: medium)")
+    p_fg.set_defaults(func=_cmd_framegen)
 
     p_anim = sub.add_parser("animatic", help="Render fast 3D blockout animatic MP4 from animated pose timeline before image generation")
     p_anim.add_argument("manifest", help="Path to animated pose YAML/JSON manifest")

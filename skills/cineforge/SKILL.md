@@ -123,11 +123,16 @@ cineforge animatic pose_timeline.yaml --out work/animatic.mp4 --fps 12
 
 ### Step B4: Run `cineforge pose-dedup` & Verify Pose Count Floor
 ```bash
+# Standard On-Twos dedup (full keyframe bank):
 cineforge pose-dedup pose_timeline.yaml --out-dir work/dedup --threshold 0.13 --fps-sample 12
+
+# OR Pure-Algorithmic FrameGen mode (~40-55% fewer generated PNGs via RigFlow TPS + DIS Optical Flow):
+cineforge pose-dedup pose_timeline.yaml --out-dir work/dedup --threshold 0.13 --fps-sample 12 --framegen
 ```
 - **HARD GATE**: Read the JSON output `unique_pose_counts`.
-  - For ANY run/walk/jog/sprint/sneak character: **`unique_pose_counts[char] >= 8`**!
-  - If `< 8`: lower `--threshold` (e.g. `0.10` or `0.11`) or check that limb joints/cycle actually animate across full L+R strides. **NEVER proceed with 2–5 poses!**
+  - In standard mode (`--framegen` off): for ANY run/walk/jog/sprint/sneak character, **`unique_pose_counts[char] >= 8`**!
+  - In algorithmic FrameGen mode (`--framegen` on): Douglas-Peucker keeps Contact Locks, foot landings, reversals, and view turns (`>= 4` key poses for `>= 1.2s` locomotion), while synthesizing smooth `12fps` (`cadence: twos`) or `24fps` (`cadence: ones`) inbetweens with matched Depth/Normal maps and pixel-locked `ground_y`. **NEVER drop below 4 key poses on moving action!**
+  - If below budget: lower `--threshold` (e.g. `0.10` or `0.11`) or switch `--framegen-preset quality`. **NEVER proceed with lazy 2–3 pose cycles!**
 
 ### Step B5: Generate EVERY Unique Pose as Native RGBA PNG & Align With `--ground-y --bg`
 1. Read `work/dedup/prompts.json`. Generate **EVERY single `pose_id`** (zero skipping, zero duplicating!) using:

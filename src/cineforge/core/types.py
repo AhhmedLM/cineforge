@@ -113,6 +113,7 @@ class PoseSceneConfig:
     fps: int = 24
     fps_sample: int = 12
     camera_keyframes: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    framegen: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -215,6 +216,7 @@ class CharacterRigSpec:
     casts_shadow: bool = True
     contact_socket_mode: str = "x_only"  # off | x_only | rigid_2d | tps_micro_reach
     motion_blur: dict[str, Any] = field(default_factory=dict)
+    framegen: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

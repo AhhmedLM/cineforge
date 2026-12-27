@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import subprocess
 import tempfile
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,6 +27,8 @@ from .core.image_io import (
     transform_rgba,
 )
 from .core.types import CharacterRigSpec, LightSpec, PropLayerSpec, RenderError, ShotConfig
+from .framegen.config import FrameGenConfig
+from .framegen.rig_flow import interpolate_rgba_pair
 from .pose3d.camera3d import Camera3D
 from .pose3d.light_blockout import resolve_light_blockout
 from .qa.inspector import QAReport, inspect_video
@@ -51,13 +54,16 @@ class RenderShotResult:
     alignment_metrics: dict[str, dict[str, AlignmentResult]] = field(default_factory=dict)
     audio_diagnostics: AudioDiagnostics | None = None
     qa_report: QAReport | None = None
+    framegen_synthesized_frames: int = 0
 
 
 class _PoseMapCharacterPlayer:
     """
     Plays back a rig-driven `pose_map.json` / `pose_map_aligned.json` character sequence with:
       - Per-pose RGBA sprites + matched per-pose Depth/Normal maps
-      - Smooth root/head translation + spring-damped bob_y
+      - Pure-algorithmic RigFlow Frame Generation (Skeleton TPS + Residual DIS Optical Flow)
+        with translation-invariant LRU caching for both 12fps (twos) and 24fps (ones) cadences
+      - Smooth root/head translation + spring-damped bob_y + strict ground clamping
       - Hybrid cloth/breathing micro-sway on held frames
       - Automatic physical `contact_socket` snapping (x_only | rigid_2d | tps_micro_reach)
     """
@@ -74,6 +80,7 @@ class _PoseMapCharacterPlayer:
         assert spec.pose_map is not None
         pm_path = Path(spec.pose_map)
         pm = load_manifest(pm_path)
+        self._pose_map_fps = max(1, int(pm.get("fps", self.fps)))
         chars_map = pm.get("characters") or {}
         if spec.name in chars_map:
             cdata = chars_map[spec.name]
@@ -87,6 +94,24 @@ class _PoseMapCharacterPlayer:
         self.poses: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
         self._bob_spring = SpringDamper(value=0.0, velocity=0.0, stiffness=52.0, damping=10.5)
         self._prev_xy: tuple[float, float] | None = None
+
+        # Resolve algorithmic FrameGen configuration (explicit character spec > pose_map flag > off)
+        if spec.framegen:
+            self._fg_cfg = FrameGenConfig.from_dict(spec.framegen)
+        elif bool(cdata.get("framegen_enabled", False)):
+            self._fg_cfg = FrameGenConfig.from_dict(str(cdata.get("framegen_preset", "balanced")))
+        else:
+            self._fg_cfg = FrameGenConfig(enabled=False)
+
+        self._fg_cache: OrderedDict[tuple[Any, ...], tuple[np.ndarray, np.ndarray, np.ndarray]] = OrderedDict()
+        self.synthesized_frames: int = 0
+        self.cache_hits: int = 0
+        self._inferred_brackets: dict[int, dict[str, Any]] = {}
+        self._sample_first_frame: dict[int, dict[str, Any]] = {}
+        for fr in self.frames:
+            si = fr.get("sample_index")
+            if isinstance(si, int) and si not in self._sample_first_frame:
+                self._sample_first_frame[si] = fr
 
         # Compute baseline grounded foot_y from grounded frames so spec.ground_y truly anchors feet to bg_clean!
         grounded_fys = [
@@ -149,19 +174,198 @@ class _PoseMapCharacterPlayer:
             )
         self._default_pid = next(iter(self.poses))
 
+        # When FrameGen is enabled on a standard (non-framegen) pose_map, auto-infer transition brackets
+        # across short On-Twos/On-Threes runs so 12fps pose banks smoothly interpolate to 24fps!
+        if self._fg_cfg.enabled and self.frames and not any(isinstance(fr.get("framegen"), dict) for fr in self.frames):
+            runs: list[tuple[int, int, str]] = []
+            start = 0
+            cur_pid = str(self.frames[0].get("pose_id", self._default_pid))
+            for idx in range(1, len(self.frames)):
+                p_i = str(self.frames[idx].get("pose_id", self._default_pid))
+                if p_i != cur_pid:
+                    runs.append((start, idx, cur_pid))
+                    start = idx
+                    cur_pid = p_i
+            runs.append((start, len(self.frames), cur_pid))
+
+            max_transition_run = max(3, int(round(self._pose_map_fps / 6.0)))
+            for r_idx in range(len(runs) - 1):
+                s0, e0, pid0 = runs[r_idx]
+                s1, _, pid1 = runs[r_idx + 1]
+                run_len = s1 - s0
+                if pid0 != pid1 and 2 <= run_len <= max_transition_run:
+                    for k in range(s0 + 1, s1):
+                        bt = (k - s0) / float(run_len)
+                        self._inferred_brackets[k] = {
+                            "pose_a": pid0,
+                            "pose_b": pid1,
+                            "t": round(bt, 4),
+                            "pose_a_twos": pid0,
+                            "pose_b_twos": pid0,
+                            "t_twos": 0.0,
+                        }
+
+    def _pose_anchors(self, pid: str) -> tuple[float, float, dict[str, Any]]:
+        pinfo = self.unique_meta.get(pid, {})
+        ref_cx = float(pinfo.get("aligned_head_cx", pinfo.get("head_cx", self.w * 0.5)))
+        ref_fy = float(pinfo.get("aligned_foot_y", pinfo.get("foot_y", self.h * 0.88)))
+        joints = pinfo.get("aligned_joints_2d") or pinfo.get("joints_2d") or {}
+        return ref_cx, ref_fy, joints if isinstance(joints, dict) else {}
+
+    def _shift_layer(
+        self,
+        rgba: np.ndarray,
+        d_map: np.ndarray,
+        n_map: np.ndarray,
+        dx: float,
+        dy: float,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        import cv2
+
+        if abs(dx) > 0.25 or abs(dy) > 0.25:
+            out_rgba = transform_rgba(rgba, (self.w * 0.5, self.h * 0.5), tx=dx, ty=dy)
+            if abs(dx) > 1.0 or abs(dy) > 1.0:
+                m_off = np.array([[1.0, 0.0, dx], [0.0, 1.0, dy]], dtype=np.float32)
+                out_d = cv2.warpAffine(d_map, m_off, (self.w, self.h), borderValue=0.0)
+                out_n = cv2.warpAffine(n_map, m_off, (self.w, self.h), borderValue=(0.0, 0.0, 1.0))
+                return out_rgba, out_d, out_n
+            return out_rgba, d_map, n_map
+        return rgba.copy(), d_map, n_map
+
+    @staticmethod
+    def _shift_joints(joints: dict[str, Any] | None, dx: float, dy: float) -> dict[str, list[float]] | None:
+        if not joints:
+            return None
+        return {
+            k: [float(v[0]) + dx, float(v[1]) + dy]
+            for k, v in joints.items()
+            if isinstance(v, (list, tuple)) and len(v) >= 2
+        }
+
+    def _synthesize_inbetween(
+        self,
+        pid_a: str,
+        pid_b: str,
+        blend_t: float,
+        cur_cx: float,
+        cur_fy: float,
+        target_fy: float,
+        offset_x: float,
+        finfo: dict[str, Any],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        rgba_a, da, na = self.poses[pid_a]
+        rgba_b, db, nb = self.poses[pid_b]
+        ref_cx_a, ref_fy_a, ja = self._pose_anchors(pid_a)
+        ref_cx_b, ref_fy_b, jb = self._pose_anchors(pid_b)
+
+        # In 'twos' cadence (12fps anime hold inside 24fps), lock target pose joints to the sample-grid frame
+        joint_src = finfo
+        if self._fg_cfg.cadence == "twos":
+            si = finfo.get("sample_index")
+            if isinstance(si, int) and si in self._sample_first_frame:
+                joint_src = self._sample_first_frame[si]
+        j_tgt_raw = joint_src.get("joints_2d") if isinstance(joint_src.get("joints_2d"), dict) else None
+        j_src_cx = float(joint_src.get("head_cx", cur_cx))
+        j_src_fy = float(joint_src.get("foot_y", cur_fy))
+
+        # Use translation-invariant canonical space anchored on pose_a when away from canvas edges
+        can_cache = (
+            self._fg_cfg.cache_size > 0
+            and (0.12 * self.w <= ref_cx_a <= 0.88 * self.w)
+            and (0.18 * self.h <= ref_fy_a <= 0.96 * self.h)
+        )
+        if can_cache:
+            j_tgt_canon = self._shift_joints(j_tgt_raw, ref_cx_a - j_src_cx, ref_fy_a - j_src_fy) if j_tgt_raw else None
+            sig_pts: list[tuple[str, int, int]] = []
+            if j_tgt_canon:
+                for jk in ("head", "l_wrist", "r_wrist", "l_ankle", "r_ankle"):
+                    if jk in j_tgt_canon:
+                        sig_pts.append((jk, int(round(j_tgt_canon[jk][0] * 0.5)), int(round(j_tgt_canon[jk][1] * 0.5))))
+            cache_key = (pid_a, pid_b, int(round(blend_t * 200.0)), tuple(sig_pts))
+            cached = self._fg_cache.get(cache_key)
+            if cached is not None:
+                self._fg_cache.move_to_end(cache_key)
+                self.cache_hits += 1
+                syn_rgba, syn_d, syn_n = cached
+            else:
+                rel_dx = ref_cx_a - ref_cx_b
+                rel_dy = ref_fy_a - ref_fy_b
+                rgba_b_s, db_s, nb_s = self._shift_layer(rgba_b, db, nb, rel_dx, rel_dy)
+                jb_s = self._shift_joints(jb, rel_dx, rel_dy)
+                res = interpolate_rgba_pair(
+                    rgba_a,
+                    rgba_b_s,
+                    blend_t,
+                    joints_a=ja or None,
+                    joints_b=jb_s,
+                    joints_target=j_tgt_canon,
+                    depth_a=da,
+                    depth_b=db_s,
+                    normal_a=na,
+                    normal_b=nb_s,
+                    config=self._fg_cfg,
+                )
+                syn_rgba = res.rgba
+                syn_d = res.depth_map if res.depth_map is not None else da
+                syn_n = res.normal_map if res.normal_map is not None else na
+                self._fg_cache[cache_key] = (syn_rgba, syn_d, syn_n)
+                if len(self._fg_cache) > self._fg_cfg.cache_size:
+                    self._fg_cache.popitem(last=False)
+                self.synthesized_frames += 1
+
+            dx = cur_cx - ref_cx_a + offset_x
+            dy = target_fy - ref_fy_a
+            return self._shift_layer(syn_rgba, syn_d, syn_n, dx, dy)
+
+        # Edge-safe direct target-space synthesis
+        dx_a = cur_cx - ref_cx_a + offset_x
+        dy_a = target_fy - ref_fy_a
+        dx_b = cur_cx - ref_cx_b + offset_x
+        dy_b = target_fy - ref_fy_b
+        rgba_a_s, da_s, na_s = self._shift_layer(rgba_a, da, na, dx_a, dy_a)
+        rgba_b_s, db_s, nb_s = self._shift_layer(rgba_b, db, nb, dx_b, dy_b)
+        ja_s = self._shift_joints(ja, dx_a, dy_a)
+        jb_s = self._shift_joints(jb, dx_b, dy_b)
+        j_tgt_s = self._shift_joints(j_tgt_raw, (cur_cx - j_src_cx) + offset_x, target_fy - j_src_fy) if j_tgt_raw else None
+        res = interpolate_rgba_pair(
+            rgba_a_s,
+            rgba_b_s,
+            blend_t,
+            joints_a=ja_s,
+            joints_b=jb_s,
+            joints_target=j_tgt_s,
+            depth_a=da_s,
+            depth_b=db_s,
+            normal_a=na_s,
+            normal_b=nb_s,
+            config=self._fg_cfg,
+        )
+        self.synthesized_frames += 1
+        return (
+            res.rgba,
+            res.depth_map if res.depth_map is not None else da_s,
+            res.normal_map if res.normal_map is not None else na_s,
+        )
+
     def render_frame_layer(
         self,
         fi: int,
         t: float,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float | None, tuple[float, float]]:
         """Return (rgba, depth_map, normal_map, ground_y, velocity_px_per_frame)."""
-        import cv2
+        if self.frames:
+            if self.fps != self._pose_map_fps:
+                src_idx = min(len(self.frames) - 1, max(0, int(round(t * self._pose_map_fps))))
+            else:
+                src_idx = min(fi, len(self.frames) - 1)
+            finfo = self.frames[src_idx]
+        else:
+            src_idx = 0
+            finfo = {}
 
-        finfo = self.frames[min(fi, len(self.frames) - 1)] if self.frames else {}
         pid = str(finfo.get("pose_id", self._default_pid))
         if pid not in self.poses:
             pid = self._default_pid
-        base_rgba, base_d, base_n = self.poses[pid]
         pinfo = self.unique_meta.get(pid, {})
 
         # Compute exact delta from canonical pose anchor to current frame's ground-anchored target!
@@ -187,18 +391,33 @@ class _PoseMapCharacterPlayer:
                 air_offset = 0.0
 
         target_fy = self._target_ground_y + air_offset
-        dx = cur_cx - ref_cx + float(self.spec.motion.get("offset_x", 0.0))
-        dy = target_fy - ref_fy
+        offset_x = float(self.spec.motion.get("offset_x", 0.0))
 
-        d_map, n_map = base_d, base_n
-        if abs(dx) > 0.25 or abs(dy) > 0.25:
-            rgba = transform_rgba(base_rgba, (self.w * 0.5, self.h * 0.5), tx=dx, ty=dy)
-            if abs(dx) > 1.0 or abs(dy) > 1.0:
-                m_off = np.array([[1.0, 0.0, dx], [0.0, 1.0, dy]], dtype=np.float32)
-                d_map = cv2.warpAffine(base_d, m_off, (self.w, self.h), borderValue=0.0)
-                n_map = cv2.warpAffine(base_n, m_off, (self.w, self.h), borderValue=(0.0, 0.0, 1.0))
-        else:
-            rgba = base_rgba.copy()
+        # Check whether this frame should be synthesized via algorithmic RigFlow FrameGen
+        used_fg = False
+        if self._fg_cfg.enabled:
+            fg_info = finfo.get("framegen") if isinstance(finfo.get("framegen"), dict) else self._inferred_brackets.get(src_idx)
+            if isinstance(fg_info, dict):
+                if self._fg_cfg.cadence == "twos" and "t_twos" in fg_info:
+                    pid_a = str(fg_info.get("pose_a_twos", fg_info.get("pose_a", pid)))
+                    pid_b = str(fg_info.get("pose_b_twos", fg_info.get("pose_b", pid)))
+                    bt = float(fg_info.get("t_twos", 0.0))
+                else:
+                    pid_a = str(fg_info.get("pose_a", pid))
+                    pid_b = str(fg_info.get("pose_b", pid))
+                    bt = float(fg_info.get("t", 0.0))
+
+                if pid_a != pid_b and pid_a in self.poses and pid_b in self.poses and 0.02 < bt < 0.98:
+                    rgba, d_map, n_map = self._synthesize_inbetween(
+                        pid_a, pid_b, bt, cur_cx, cur_fy, target_fy, offset_x, finfo
+                    )
+                    used_fg = True
+
+        if not used_fg:
+            base_rgba, base_d, base_n = self.poses[pid]
+            dx = cur_cx - ref_cx + offset_x
+            dy = target_fy - ref_fy
+            rgba, d_map, n_map = self._shift_layer(base_rgba, base_d, base_n, dx, dy)
 
         # Automatic physical Contact Socket alignment (e.g. hand gripping rival shoulder)
         sockets = finfo.get("contact_sockets") or []
@@ -695,6 +914,9 @@ def render_shot(
             dynamic_jump_warn_db=shot_cfg.audio.dynamic_jump_warn_db,
         )
 
+    total_fg_synth = sum(
+        int(getattr(ctrl, "synthesized_frames", 0)) for mode, ctrl, _, _, _ in char_entries if mode == "pose_map"
+    )
     return RenderShotResult(
         output_mp4=str(out_path),
         total_frames=total_frames,
@@ -705,4 +927,5 @@ def render_shot(
         alignment_metrics=alignment_metrics,
         audio_diagnostics=audio_diag,
         qa_report=qa_report,
+        framegen_synthesized_frames=total_fg_synth,
     )

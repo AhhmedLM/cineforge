@@ -210,6 +210,14 @@ def parse_pose_scene(data: dict[str, Any]) -> PoseSceneConfig:
         data.get("key_light_dir"), (0.55, 0.75, 0.65)
     )
     cam_kf = dict(data.get("camera_keyframes", cam_d.get("keyframes", {})) or {})
+    fg_raw = data.get("framegen")
+    fg_dict: dict[str, Any] = {}
+    if fg_raw is not None:
+        from dataclasses import asdict
+
+        from ..framegen.config import FrameGenConfig
+
+        fg_dict = asdict(FrameGenConfig.from_dict(fg_raw))
 
     return PoseSceneConfig(
         camera=camera,
@@ -225,6 +233,7 @@ def parse_pose_scene(data: dict[str, Any]) -> PoseSceneConfig:
         fps=int(data.get("fps", 24)),
         fps_sample=int(data.get("fps_sample", 12)),
         camera_keyframes=cam_kf,
+        framegen=fg_dict,
     )
 
 
@@ -272,6 +281,14 @@ def parse_shot_config(
             if v is not None
         }
         gy = c.get("ground_y")
+        c_fg_raw = c.get("framegen")
+        c_fg_dict: dict[str, Any] = {}
+        if c_fg_raw is not None:
+            from dataclasses import asdict
+
+            from ..framegen.config import FrameGenConfig
+
+            c_fg_dict = asdict(FrameGenConfig.from_dict(c_fg_raw))
         characters.append(
             CharacterRigSpec(
                 name=str(c.get("name", f"character_{idx + 1}")),
@@ -297,6 +314,7 @@ def parse_shot_config(
                 casts_shadow=bool(c.get("casts_shadow", True)),
                 contact_socket_mode=str(c.get("contact_socket_mode", "x_only")),
                 motion_blur=dict(c.get("motion_blur", {}) or {}),
+                framegen=c_fg_dict,
             )
         )
 

@@ -386,6 +386,10 @@ def align_sprites_to_pose_map(
                     pinfo["root_y"] = round(float(pinfo["root_y"]) + shift_y, 2)
                 if isinstance(pinfo.get("waist_pivot"), list) and len(pinfo["waist_pivot"]) == 2:
                     pinfo["waist_pivot"][1] = round(float(pinfo["waist_pivot"][1]) + shift_y, 2)
+                if isinstance(pinfo.get("joints_2d"), dict):
+                    for jxy in pinfo["joints_2d"].values():
+                        if isinstance(jxy, list) and len(jxy) == 2:
+                            jxy[1] = round(float(jxy[1]) + shift_y, 2)
                 for sock in pinfo.get("contact_sockets") or []:
                     for sk in ("source_xy", "target_xy"):
                         if isinstance(sock.get(sk), list) and len(sock[sk]) == 2:
@@ -399,6 +403,10 @@ def align_sprites_to_pose_map(
                     fr["root_y"] = round(float(fr["root_y"]) + shift_y, 2)
                 if isinstance(fr.get("waist_pivot"), list) and len(fr["waist_pivot"]) == 2:
                     fr["waist_pivot"][1] = round(float(fr["waist_pivot"][1]) + shift_y, 2)
+                if isinstance(fr.get("joints_2d"), dict):
+                    for jxy in fr["joints_2d"].values():
+                        if isinstance(jxy, list) and len(jxy) == 2:
+                            jxy[1] = round(float(jxy[1]) + shift_y, 2)
                 for sock in fr.get("contact_sockets") or []:
                     for sk in ("source_xy", "target_xy"):
                         if isinstance(sock.get(sk), list) and len(sock[sk]) == 2:
@@ -443,7 +451,23 @@ def align_sprites_to_pose_map(
         pose3d_max_h = max(float(pinfo.get("bbox_h", 260.0)) for pinfo in unique_poses.values())
         target_ref_h = float(ref_height_px) if ref_height_px is not None else pose3d_max_h
         u_scale = target_ref_h / max(1.0, max_raw_h)
+        geom_scale = target_ref_h / max(1.0, pose3d_max_h)
         uniform_scales[cname] = round(u_scale, 4)
+
+        # If ref_height_px changed character scale relative to pose3d, scale joints_2d around (head_cx, foot_y)
+        if abs(geom_scale - 1.0) > 1e-3:
+            for item in (*unique_poses.values(), *frames_list):
+                jmap = item.get("joints_2d")
+                if not isinstance(jmap, dict):
+                    continue
+                ax_ref = float(item.get("head_cx", canvas_w * 0.5))
+                ay_ref = float(item.get("foot_y", effective_ground_y))
+                for jname, jxy in jmap.items():
+                    if isinstance(jxy, list) and len(jxy) == 2:
+                        jmap[jname] = [
+                            round(ax_ref + (float(jxy[0]) - ax_ref) * geom_scale, 2),
+                            round(ay_ref + (float(jxy[1]) - ay_ref) * geom_scale, 2),
+                        ]
 
         char_out_dir = out_root / cname
         char_out_dir.mkdir(parents=True, exist_ok=True)
@@ -497,6 +521,14 @@ def align_sprites_to_pose_map(
             pinfo["applied_scale"] = round(sc, 4)
             pinfo["aligned_head_cx"] = new_meas["head_cx"]
             pinfo["aligned_foot_y"] = new_meas["foot_y"]
+            if isinstance(pinfo.get("joints_2d"), dict):
+                corr_dx = float(new_meas["head_cx"]) - target_head_cx
+                corr_dy = float(new_meas["foot_y"]) - target_foot_y
+                pinfo["aligned_joints_2d"] = {
+                    jk: [round(float(jv[0]) + corr_dx, 2), round(float(jv[1]) + corr_dy, 2)]
+                    for jk, jv in pinfo["joints_2d"].items()
+                    if isinstance(jv, list) and len(jv) == 2
+                }
 
             fc = pinfo.get("feet_contact") or {}
             is_grounded = bool(fc.get("left") or fc.get("right")) if isinstance(fc, dict) and fc else True

@@ -24,13 +24,18 @@ CineForge has **no GUI by design**. It is built from the ground up for **AI codi
    - **Automatic Physical Contact Sockets (`contact_socket`)** — snaps interacting joints (e.g. hand-to-shoulder) via `x_only`, `rigid_2d`, or pinned Thin-Plate Spline **`tps_micro_reach`** (`deform_rgba_mls`) with zero foot lift.
    - Multi-level `HierarchicalCharacterRig` (`waist → torso → collar → head`, segmented arms with joint-cap healing), ECC facial alignment (`< 0.2px`), 4/6-viseme lip-sync, and hybrid micro-life sway on held `pose_map` frames.
 
-3. **2.5D/3D Scene Compositor, `HingedPlane` & Animated 3D Lighting (`cineforge.scene3d`)**
+3. **Pure-Algorithmic Frame Generation (`cineforge.framegen`) — Zero AI Models**
+   - **Key-Pose Reduction (`cineforge pose-dedup --framegen`)** — anchor-locked Douglas-Peucker 3D skeletal keyframe selection cuts required generated Native RGBA poses by **~40%–55%** (preserving Contact Locks, foot landings, sharp reversals, and view-angle turns) while exporting exact inbetween brackets and 2D projected joint trajectories (`joints_2d`).
+   - **4-Stage RigFlow Inbetweening (`interpolate_rgba_pair`)** — combines Skeleton-Guided Thin-Plate Spline (TPS) coarse alignment (with arc-preserving 2D bone interpolation), Residual Bidirectional DIS Optical Flow (`cv2.DISOpticalFlow`), vectorized `bincount` midpoint forward-splatting, and occlusion-aware premultiplied alpha blending with single-pass bicubic remapping + matched Depth/Normal warping and translation-invariant LRU caching.
+   - **Native `12fps` & `24fps` Cadences** — supports both fluid `cadence: ones` (`24fps` or native `12fps`) and stepped anime On-Twos (`cadence: twos` inside `24fps`) with pixel-locked grounding (`ground_y`), plus standalone pair & video framegen (`cineforge framegen` for `12→24fps` upsampling / slow-motion with automatic scene-cut detection).
+
+4. **2.5D/3D Scene Compositor, `HingedPlane` & Animated 3D Lighting (`cineforge.scene3d`)**
    - Native **`HingedPlane` / Prop3D** (`quad_morph` & `hinge_3d` modes) with 3D edge thickness & texture, dynamic rotated surface normals/depth, and velocity-driven premultiplied **Directional Motion Blur**.
    - **Universal `keyframes:`** across `camera_motion`, `characters`, `props`, `lights` (thread-safe!), `lens`, and `color_grade`.
    - **Unified Light Sweep Portals (`sweep_anchor`)** linking floor lighting and volumetric shafts continuously to moving `HingedPlane` edges with zero mid-transition splits.
    - **Upgraded Projected Silhouette Shadows** — tracks moving layer offsets, stays anchored to `ground_y` during jumps, supports backlit forward projection, and tints shadows with ambient light color; plus optional per-pixel `depth_composite`.
 
-4. **Custom Cinematic Library, Foley Audio, `color_lock`, Strict Anti-Slacking Validator & Automated QA (`cineforge.cinema`, `cineforge.audio`, `cineforge.qa`)**
+5. **Custom Cinematic Library, Foley Audio, `color_lock`, Strict Anti-Slacking Validator & Automated QA (`cineforge.cinema`, `cineforge.audio`, `cineforge.qa`)**
    - **Motion Physics**: 10 named easing presets (`linear`, `smoothstep`, `smootherstep`, `ease_in`, `ease_out`, `ease_in_out`, `cinematic_push`, `anticipate`, `overshoot`, `hold`), custom 4-float cubic Bézier `[p1x, p1y, p2x, p2y]`, `KeyframeTrack`, `VectorKeyframeTrack`, `SpringDamper`, and `SecondaryMotionLag`.
    - **Color Science & Cross-Angle `color_lock`**: Filmic **ACES** / **AgX** tone mapping, `.cube` 3D LUTs, CIE-Lab **`match_color_lab`** (`color_match_ref`), sequence-wide `color_lock` / `shot_grade`, halation, and organic film grain.
    - **Audio Mastering & Foley**: Unified `foley_events` (`at`, `sample`, `gain_db`, `pan`, pitch/gain jitter), optional stereo panning, gentle `soft_knee_compressor`, strict **`NaN`/`Inf` guard**, and **2-pass linear `-16 LUFS` loudnorm** preserving dramatic hits.
@@ -46,13 +51,13 @@ flowchart LR
     AI["AI Agent (CLI / SDK / Skill)"] --> Val["validate / schema"]
     AI --> Pose["pose3d: 3D Timeline + Light Blockout"]
     Pose -->|"cineforge animatic"| Prev["3D Blockout Preview MP4"]
-    Pose -->|"cineforge pose-dedup (On Twos)"| Dedup["unique_poses/ + pose_map.json"]
+    Pose -->|"cineforge pose-dedup [--framegen]"| Dedup["unique_poses/ + pose_map.json"]
     Dedup -->|"Native RGBA Prompts"| ImgGen["Multimodal Image Gen"]
-    ImgGen -->|"cineforge sprite-align"| Rig["rig2d: pose_map_aligned + Contact Sockets + Hierarchical Rig"]
+    ImgGen -->|"cineforge sprite-align"| Rig["rig2d + framegen: RigFlow TPS+DIS Inbetweens & Contact Sockets"]
     Rig --> Scene["scene3d: HingedPlane + Animated 3D Lights + Portal Sweep + Motion Blur"]
     Scene --> Cinema["cinema: Color Match + ACES/AgX + LUTs + Lens"]
     Cinema --> Audio["audio: Foley + Soft-Knee + 2-Pass -16 LUFS + color_lock Editor"]
-    Audio --> MP4["1080p@24fps H.264 CRF 15 (+faststart)"]
+    Audio --> MP4["1080p@12/24fps H.264 CRF 15 (+faststart)"]
     MP4 --> QA["qa: Contact Sheet + Audio Dynamics + Light/Cut Continuity JSON"]
 ```
 
@@ -79,7 +84,7 @@ pip install -e ".[dev]"
 ## Quickstart (CLI)
 
 ```bash
-# 1. Discover all presets (including easing curves) & inspect JSON schemas
+# 1. Discover all presets (including easing curves & framegen presets) & inspect JSON schemas
 cineforge presets
 cineforge schema shot
 
@@ -89,15 +94,19 @@ cineforge validate examples/demo_shot.yaml
 # 3. Render 3D Pose references + Light Blockout + Auto-Rig JSON
 cineforge pose examples/demo_pose.yaml --out-dir examples/output/pose
 
-# 4. (Action shots) Preview 3D animatic, deduplicate poses, and align Native RGBA sprites
+# 4. (Action shots) Preview 3D animatic, deduplicate poses (add --framegen to cut generated PNGs ~40-55%), and align Native RGBA sprites
 cineforge animatic pose_timeline.yaml --out work/animatic.mp4
-cineforge pose-dedup pose_timeline.yaml --out-dir work/dedup
+cineforge pose-dedup pose_timeline.yaml --out-dir work/dedup --framegen
 cineforge sprite-align work/dedup/pose_map.json --generated-dir work/gen_rgba --out-dir work/aligned
 
-# 5. Render shot (fast --preview draft or full 1080p@24fps with Visual & Audio QA)
+# 5. Standalone algorithmic FrameGen (RGBA sprite pair or 12->24fps / slow-motion video with cut detection)
+cineforge framegen --a pose_0.png --b pose_1.png --out-dir work/inbetweens --steps 2 --preset balanced
+cineforge framegen --video out/shot_12fps.mp4 --out out/shot_24fps.mp4 --target-fps 24
+
+# 6. Render shot (fast --preview draft or full 1080p@12/24fps with Visual & Audio QA)
 cineforge render examples/demo_shot.yaml --out examples/output/demo_shot.mp4 --validate --qa
 
-# 6. Assemble multi-angle film with color_lock & single 2-pass -16 LUFS mastering
+# 7. Assemble multi-angle film with color_lock & single 2-pass -16 LUFS mastering
 cineforge assemble examples/demo_sequence.yaml --out examples/output/demo_film.mp4
 ```
 
@@ -162,10 +171,11 @@ lens = LensConfig(vignette_strength=0.14, handheld_amp_px=2.0)
 
 ## نبذة سريعة بالعربية
 
-**CineForge v8.0** هو محرك سينمائي مفتوح المصدر **بدون واجهة (Headless)** مصمم خصيصاً ليقوده وكلاء الذكاء الاصطناعي عبر أوامر CLI وملفات YAML/JSON ومكتبة بايثون، لتحويل الصور الثابتة والوضعيات الشفافة (Native RGBA) إلى أفلام بدقة `1080p@24fps` بدون الاعتماد على نماذج توليد الفيديو.
+**CineForge v8.0** هو محرك سينمائي مفتوح المصدر **بدون واجهة (Headless)** مصمم خصيصاً ليقوده وكلاء الذكاء الاصطناعي عبر أوامر CLI وملفات YAML/JSON ومكتبة بايثون، لتحويل الصور الثابتة والوضعيات الشفافة (Native RGBA) إلى أفلام بدقة `1080p@12/24fps` بدون الاعتماد على نماذج توليد الفيديو.
 
 أبرز ميزات المحرك والمهارة الصارمة:
 - **استوديو الهيكل الزمني ودورات الحركة الإجرائية (`pose3d` + `cycle` + `pose-dedup` + `animatic`)**: دورات مشي وركض وجري سريع وتسلل مدمجة من **8 مراحل كاملة (يمين + يسار)** بقفل سرعة خطوة فيزيائي يمنع الانزلاق، معاينة بروفة سريعة بالصوت قبل توليد الصور، وعزل الوضعيات الفريدة مع حماية التلامس (`Contact Lock`) وقفل الذروات (`Key Extremes`) وإنتاج `pose_map.json`.
+- **محرك توليد الإطارات البينية الخوارزمي بدون AI (`cineforge.framegen` + `pose-dedup --framegen` + `cineforge framegen`)**: تقليص عدد الصور المطلوب توليدها بنسبة **40%–55%** عبر اختيار الوضعيات المفتاحية (Douglas-Peucker ثلاثي الأبعاد)، ثم توليد الإطارات البينية خوارزمياً بـ **تشويه الهيكل الموجَّه بالمفاصل (TPS) + التدفق البصري ثنائي الاتجاه (DIS Optical Flow) + دمج يراعي الاختفاء وتحديث خرائط العمق والـ Normals** لمعدلات `12fps` و`24fps` (`ones` / `twos`) مع ذاكرة كاش ذكية ودعم رفع فريمات الفيديو مع كشف تغيّر المشاهد.
 - **تثبيت الأقدام على الأرضية ومنع الطفو (`sprite-align --ground-y --bg` + `ground_check_overlay.png`)**: محاذاة تلقائية للشخصيات الشفافة (Native RGBA) مباشرة على خط الأرضية المقاس بالبكسل مع الحفاظ على القفزات الهوائية، وإصدار صورة معاينة تلامس على الخلفية للتحقق البصري قبل الرندر.
 - **توحيد الإضاءة والاتساق عبر الزوايا (`light_blockout` + `color_lock` + `contact_socket`)**: اتجاه ضوء عالمي واحد يولّد تلقائياً إضاءة الكاميرا وظلال السيلويت المسقطة وتوجيهات البرومبت لكل زاوية، قفل ألوان ومطابقة CIE-Lab عبر القطع السينمائي، والتصاق فيزيائي تلقائي للأيدي والأغراض (`tps_micro_reach` / `x_only`).
 - **العمارة والحركة (`HingedPlane` + `light_sweep_anchor` + Motion Blur)**: تحريك الأبواب والنوافذ ثلاثياً مع سُمك الحافة وخامتها وتحديث الـ Normals، مسح ضوئي متصل ببوابة موحّدة، وضبابية حركة اتجاهية بالسرعة الفعلية.

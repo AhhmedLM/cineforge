@@ -30,7 +30,7 @@ _SHOT_TOP_KEYS = {
 _POSE_TOP_KEYS = {
     "camera", "characters", "outputs", "key_light_dir", "light_blockout",
     "show_ground_grid", "grid_extent_m", "grid_step_m", "background_color",
-    "duration", "fps", "fps_sample", "camera_keyframes",
+    "duration", "fps", "fps_sample", "camera_keyframes", "framegen",
 }
 
 _SEQ_TOP_KEYS = {
@@ -42,7 +42,7 @@ _CHAR_KEYS = {
     "name", "char_rgba", "master", "z_depth", "rig", "visemes", "eyes_closed", "audio",
     "lead_in", "shadow_ellipse", "motion", "mesh_deform", "depth_map", "normal_map",
     "pose_depth_map", "pose_normal_map", "pose_map", "poses_dir", "pose_images",
-    "ground_y", "casts_shadow", "contact_socket_mode", "motion_blur",
+    "ground_y", "casts_shadow", "contact_socket_mode", "motion_blur", "framegen",
 }
 
 _PROP_KEYS = {
@@ -255,16 +255,22 @@ def validate_manifest(
                     cdata = pm_chars.get(c.name) or (next(iter(pm_chars.values())) if pm_chars else None)
                     if isinstance(cdata, dict):
                         u_cnt = int(cdata.get("unique_pose_count", len(cdata.get("unique_poses") or {})))
+                        fg_on = bool(cdata.get("framegen_enabled", False))
+                        inb_cnt = int(cdata.get("inbetween_frame_count", 0))
                         pm_frames = cdata.get("frames") or []
                         xs = [float(f["root_x"]) for f in pm_frames if isinstance(f, dict) and "root_x" in f]
                         span_x = (max(xs) - min(xs)) if len(xs) >= 2 else 0.0
                         if span_x > 30.0:
-                            min_poses = 6 if cfg.duration >= 1.2 else 4
+                            if fg_on and inb_cnt > 0:
+                                min_poses = 4 if cfg.duration >= 1.2 else 3
+                            else:
+                                min_poses = 6 if cfg.duration >= 1.2 else 4
                             if u_cnt < min_poses:
+                                mode_lbl = "FrameGen key-pose" if (fg_on and inb_cnt > 0) else "pose_map"
                                 warnings.append(
-                                    f"characters[{i}] ({c.name}): moving pose_map translates {span_x:.0f}px over "
+                                    f"characters[{i}] ({c.name}): moving {mode_lbl} translates {span_x:.0f}px over "
                                     f"{cfg.duration:.2f}s with only {u_cnt} unique pose(s) (minimum {min_poses}; "
-                                    "use 8+ for full L+R run/walk cycles and keep pose-dedup threshold <= 0.14)."
+                                    "use 8+ for full L+R run/walk cycles or >=4 key poses with pose-dedup --framegen)."
                                 )
                         max_drift = float(cdata.get("max_grounded_drift_px", 0.0))
                         if max_drift > 3.5:
@@ -513,6 +519,14 @@ def export_json_schema(kind: str) -> dict[str, Any]:
                 "duration": {"type": "number", "default": 0.0, "description": ">0 enables 3D timeline for pose-dedup & animatic"},
                 "fps": {"type": "integer", "default": 24},
                 "fps_sample": {"type": "integer", "default": 12},
+                "framegen": {
+                    "oneOf": [
+                        {"type": "boolean"},
+                        {"type": "string", "enum": ["fast", "balanced", "quality", "aggressive", "off"]},
+                        {"type": "object"},
+                    ],
+                    "description": "Algorithmic RigFlow FrameGen keyframe reduction settings.",
+                },
                 "camera": {"type": "object"},
                 "camera_keyframes": {"type": "object", "additionalProperties": keyframe_list},
                 "light_blockout": {

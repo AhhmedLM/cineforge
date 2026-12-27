@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import bisect
 import copy
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,8 @@ import numpy as np
 
 from ..core.config import dump_manifest
 from ..core.types import LightBlockoutConfig, PoseSceneConfig
+from ..framegen.keyframe_select import select_framegen_keyframes
+from ..framegen.rig_flow import FRAMEGEN_JOINTS
 from .camera3d import Camera3D
 from .light_blockout import resolve_light_blockout
 from .renderer import render_pose_scene
@@ -67,6 +70,9 @@ class PoseDedupResult:
     total_video_frames: int
     sampled_frames: int
     pose_map: dict[str, Any]
+    framegen_enabled: bool = False
+    inbetween_frame_counts: dict[str, int] = field(default_factory=dict)
+    baseline_pose_counts: dict[str, int] = field(default_factory=dict)
 
 
 def _normalized_local_joints(char: PosedCharacter) -> dict[str, np.ndarray]:
@@ -218,6 +224,13 @@ def _project_character_frame_metadata(
             sock["target_xy"] = [float(ct["target_xy"][0]), float(ct["target_xy"][1])]
         sockets.append(sock)
 
+    joints_2d: dict[str, list[float]] = {}
+    for jname in FRAMEGEN_JOINTS:
+        if jname in proj:
+            u, v, _ = proj[jname]
+            if math.isfinite(u) and math.isfinite(v):
+                joints_2d[jname] = [round(float(u), 2), round(float(v), 2)]
+
     l_touch, r_touch = _foot_contact_signature(char)
     return {
         "head_cx": head_xy[0],
@@ -230,7 +243,54 @@ def _project_character_frame_metadata(
         "feet_contact": {"left": l_touch, "right": r_touch},
         "shadow_vector": shadow_vec,
         "contact_sockets": sockets,
+        "joints_2d": joints_2d,
     }
+
+
+def _dedup_sample_indices(
+    cname: str,
+    indices: list[int],
+    seq: list[PosedCharacter],
+    sampled_cams: list[Camera3D],
+    is_contact: list[bool],
+    explicit_per_s: list[list[dict[str, Any]]],
+    is_extreme: list[bool],
+    threshold: float,
+) -> tuple[list[tuple[str, int, bool]], dict[int, str]]:
+    """Cluster a list of sample indices into canonical unique poses with Contact & Extremes Lock."""
+    canonicals: list[tuple[str, int, bool]] = []
+    idx_to_pose: dict[int, str] = {}
+
+    for i in indices:
+        force_new = False
+        best_pid: str | None = None
+        best_dist = float("inf")
+
+        for pid, c_idx, c_is_contact in canonicals:
+            # Contact Lock Rule: NEVER merge a contact frame with a non-contact frame!
+            if is_contact[i] != c_is_contact:
+                continue
+            if is_contact[i] and bool(explicit_per_s[i]) != bool(explicit_per_s[c_idx]):
+                continue
+            d = compute_pose_distance(seq[i], seq[c_idx], sampled_cams[i], sampled_cams[c_idx])
+            if d < best_dist:
+                best_dist = d
+                best_pid = pid
+
+        if best_pid is None or best_dist >= float(threshold):
+            force_new = True
+        elif is_extreme[i] and best_dist >= float(threshold) * 0.65:
+            force_new = True
+
+        if force_new:
+            pid = f"{cname}_pose_{len(canonicals):03d}"
+            canonicals.append((pid, i, is_contact[i]))
+            idx_to_pose[i] = pid
+        else:
+            assert best_pid is not None
+            idx_to_pose[i] = best_pid
+
+    return canonicals, idx_to_pose
 
 
 def run_pose_dedup(
@@ -239,21 +299,34 @@ def run_pose_dedup(
     threshold: float = 0.14,
     fps_sample: int | None = None,
     outputs: list[str] | None = None,
+    *,
+    framegen: bool | None = None,
+    framegen_preset: str | None = None,
+    max_inbetween_gap: int | None = None,
 ) -> PoseDedupResult:
     """
     Rig-Driven Pose Deduplication pipeline:
       1. Evaluates the animated 3D skeleton timeline at `fps_sample` (default 12fps — On Twos).
       2. Locks Contact frames (Contact Lock) and local motion extremes (Key Extremes).
-      3. Clusters remaining frames per character by normalized 3D + view-angle `pose_distance < threshold`.
-      4. Renders `unique_poses/<char>/<pose_id>_{mannequin,openpose,depth,normal,silhouette}.png`
+      3. When `framegen=True` (or manifest `framegen.enabled=True`), runs Douglas-Peucker
+         3D skeletal keyframe selection to cut required generated pose PNGs by ~40%–55% while
+         exporting exact inbetween brackets + 2D joint trajectories for algorithmic synthesis.
+      4. Clusters unique poses per character by normalized 3D + view-angle `pose_distance < threshold`.
+      5. Renders `unique_poses/<char>/<pose_id>_{mannequin,openpose,depth,normal,silhouette}.png`
          plus `prompts.json` (Native RGBA transparent PNG directives + light blockout).
-      5. Exports `pose_map.json` mapping every 24fps video frame 0..N-1 to canonical pose IDs,
-         head_cx, foot_y, waist_pivot, root_x, shadow_vector, and contact_sockets.
+      6. Exports `pose_map.json` mapping every video frame 0..N-1 to canonical pose IDs,
+         optional `framegen` inbetween brackets, `joints_2d`, `head_cx`, `foot_y`, `waist_pivot`,
+         `root_x`, `shadow_vector`, and `contact_sockets`.
     """
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     unique_root = out_root / "unique_poses"
     unique_root.mkdir(parents=True, exist_ok=True)
+
+    cfg_fg = config.framegen or {}
+    fg_enabled = bool(framegen) if framegen is not None else bool(cfg_fg.get("enabled", False))
+    fg_preset = str(framegen_preset if framegen_preset is not None else cfg_fg.get("preset", "balanced")).strip().lower()
+    fg_gap = max_inbetween_gap if max_inbetween_gap is not None else cfg_fg.get("max_inbetween_gap")
 
     dur = float(config.duration) if config.duration > 0.0 else (1.0 / max(1, config.fps))
     video_fps = max(1, int(config.fps))
@@ -291,6 +364,7 @@ def run_pose_dedup(
         "total_frames": total_video_frames,
         "resolution": [config.camera.width, config.camera.height],
         "transparency_mode": "native_rgba",
+        "framegen_enabled": fg_enabled,
         "light_blockout": lb_info,
         "characters": {},
     }
@@ -298,11 +372,14 @@ def run_pose_dedup(
         "schema_version": "8.0",
         "transparency_requirement": "true transparent RGBA PNG (NO green screen / NO #00FF00 chroma key)",
         "light_directive": lb_info["prompt_directive"],
+        "framegen_enabled": fg_enabled,
         "characters": {},
     }
     unique_counts: dict[str, int] = {}
+    inbetween_counts: dict[str, int] = {}
+    baseline_counts: dict[str, int] = {}
 
-    # 2. Per-character deduplication with Contact Lock + Extremes Lock
+    # 2. Per-character deduplication with Contact Lock + Extremes Lock (+ optional FrameGen keyframe reduction)
     for cname in char_names:
         cspec = spec_by_name[cname]
         seq = [sampled_chars[i][cname] for i in range(n_samples)]
@@ -311,61 +388,54 @@ def run_pose_dedup(
         foot_sigs = [_foot_contact_signature(ch) for ch in seq]
         explicit_per_s = [_active_explicit_contacts(cspec.contacts, sample_times[i], dt_sample) for i in range(n_samples)]
         is_contact = [False] * n_samples
+        is_landing = [False] * n_samples
         for i in range(n_samples):
             if explicit_per_s[i]:
                 is_contact[i] = True
+                is_landing[i] = True
             elif i > 0 and foot_sigs[i] != foot_sigs[i - 1]:
                 is_contact[i] = True
+                prev_l, prev_r = foot_sigs[i - 1]
+                cur_l, cur_r = foot_sigs[i]
+                if (cur_l and not prev_l) or (cur_r and not prev_r):
+                    is_landing[i] = True
 
         # Detect motion extremes (local maxima of pose change speed / displacement from neighbors)
-        step_dists = [0.0] * n_samples
-        for i in range(1, n_samples):
-            step_dists[i] = compute_pose_distance(seq[i - 1], seq[i], sampled_cams[i - 1], sampled_cams[i])
         is_extreme = [False] * n_samples
         for i in range(1, n_samples - 1):
-            # Velocity peak or turning point (pose acceleration sign reversal on active joints)
             d_prev = compute_pose_distance(seq[i], seq[i - 1], sampled_cams[i], sampled_cams[i - 1])
             d_next = compute_pose_distance(seq[i], seq[i + 1], sampled_cams[i], sampled_cams[i + 1])
             d_span = compute_pose_distance(seq[i - 1], seq[i + 1], sampled_cams[i - 1], sampled_cams[i + 1])
-            # Reversal: i is farther from neighbors than neighbors are from each other (apex / bounce!)
             if d_prev + d_next > max(threshold * 0.8, d_span * 1.35):
                 is_extreme[i] = True
 
-        # Build canonical pose bank
-        # Each canonical entry: (pose_id, sample_idx, is_contact_flag)
-        canonicals: list[tuple[str, int, bool]] = []
-        sample_to_pose: list[str] = []
+        # Compute standard baseline dedup bank (instant math, zero rendering)
+        base_canonicals, base_idx_to_pose = _dedup_sample_indices(
+            cname, list(range(n_samples)), seq, sampled_cams, is_contact, explicit_per_s, is_extreme, threshold
+        )
+        baseline_counts[cname] = len(base_canonicals)
 
-        for i in range(n_samples):
-            force_new = False
-            best_pid: str | None = None
-            best_dist = float("inf")
-
-            for pid, c_idx, c_is_contact in canonicals:
-                # Contact Lock Rule: NEVER merge a contact frame with a non-contact frame!
-                if is_contact[i] != c_is_contact:
-                    continue
-                # If explicit contact types differ, keep distinct
-                if is_contact[i] and bool(explicit_per_s[i]) != bool(explicit_per_s[c_idx]):
-                    continue
-                d = compute_pose_distance(seq[i], seq[c_idx], sampled_cams[i], sampled_cams[c_idx])
-                if d < best_dist:
-                    best_dist = d
-                    best_pid = pid
-
-            if best_pid is None or best_dist >= float(threshold):
-                force_new = True
-            elif is_extreme[i] and best_dist >= float(threshold) * 0.65:
-                # Preserve sharper anime extremes even at 65% of normal dedup threshold
-                force_new = True
-
-            if force_new:
-                pid = f"{cname}_pose_{len(canonicals):03d}"
-                canonicals.append((pid, i, is_contact[i]))
-                sample_to_pose.append(pid)
-            else:
-                assert best_pid is not None
-                sample_to_pose.append(best_pid)
+        kf_res = None
+        if fg_enabled:
+            kf_res = select_framegen_keyframes(
+                seq=seq,
+                cams=sampled_cams,
+                sample_times=sample_times,
+                pose_distance_fn=compute_pose_distance,
+                foot_sigs=foot_sigs,
+                explicit_contacts=explicit_per_s,
+                preset=fg_preset,
+                threshold=threshold,
+                max_inbetween_gap=int(fg_gap) if fg_gap is not None else None,
+            )
+            canonicals, key_idx_to_pose = _dedup_sample_indices(
+                cname, kf_res.key_indices, seq, sampled_cams, is_landing, explicit_per_s, is_extreme, threshold
+            )
+            key_times = [sample_times[k] for k in kf_res.key_indices]
+        else:
+            canonicals = base_canonicals
+            key_idx_to_pose = base_idx_to_pose
+            key_times = []
 
         unique_counts[cname] = len(canonicals)
 
@@ -414,36 +484,93 @@ def run_pose_dedup(
                 }
             )
 
-        # Map EVERY 24fps video frame 0..N-1 to its nearest On-Twos sampled pose + interpolated root/anchors
+        # Map EVERY video frame 0..N-1 to canonical pose(s), optional framegen bracket, and exact anchors/joints_2d
         video_frames: list[dict[str, Any]] = []
+        inb_frame_count = 0
         for fi in range(total_video_frames):
             t_vid = fi / float(video_fps)
             s_idx = min(n_samples - 1, int(math.floor(t_vid * sample_fps + 1e-6)))
-            pid = sample_to_pose[s_idx]
-            # Evaluate exact frame anchors (root_x/foot_y/contact_sockets smoothly updated at video fps!)
+
             cam_f, pchars_f, _ = evaluate_pose_scene_at(config, t_vid)
             pdict_f = {c.name: c for c in pchars_f}
             act_c = _active_explicit_contacts(cspec.contacts, t_vid, 1.0 / float(video_fps))
             fmeta = _project_character_frame_metadata(pdict_f[cname], pdict_f, cam_f, act_c, shadow_vec)
-            video_frames.append(
-                {
+
+            if fg_enabled and kf_res is not None:
+                pos = max(0, min(len(kf_res.key_indices) - 1, bisect.bisect_right(key_times, t_vid + 1e-6) - 1))
+                ka = kf_res.key_indices[pos]
+                kb = kf_res.key_indices[min(len(kf_res.key_indices) - 1, pos + 1)]
+                pid_a = key_idx_to_pose[ka]
+                pid_b = key_idx_to_pose[kb]
+                if ka == kb or pid_a == pid_b:
+                    bt_ones = 0.0
+                else:
+                    bt_ones = float(np.clip((t_vid - sample_times[ka]) / max(1e-6, sample_times[kb] - sample_times[ka]), 0.0, 1.0))
+
+                s_ka, s_kb, bt_twos = kf_res.sample_brackets[s_idx]
+                pid_a_twos = key_idx_to_pose[s_ka]
+                pid_b_twos = key_idx_to_pose[s_kb]
+                if pid_a_twos == pid_b_twos:
+                    bt_twos = 0.0
+
+                pid = pid_a if bt_ones < 0.5 else pid_b
+                is_inb = (pid_a != pid_b and 0.02 < bt_ones < 0.98) or (pid_a_twos != pid_b_twos and 0.02 < bt_twos < 0.98)
+                if is_inb:
+                    inb_frame_count += 1
+
+                frame_entry: dict[str, Any] = {
                     "frame": fi,
                     "time_s": round(t_vid, 4),
                     "pose_id": pid,
                     "sample_index": s_idx,
                     "is_contact": is_contact[s_idx],
                     "is_extreme": is_extreme[s_idx],
+                    "is_inbetween": is_inb,
                     **fmeta,
                 }
-            )
+                if is_inb:
+                    frame_entry["framegen"] = {
+                        "pose_a": pid_a,
+                        "pose_b": pid_b,
+                        "t": round(bt_ones, 4),
+                        "pose_a_twos": pid_a_twos,
+                        "pose_b_twos": pid_b_twos,
+                        "t_twos": round(bt_twos, 4),
+                    }
+                video_frames.append(frame_entry)
+            else:
+                pid = key_idx_to_pose[s_idx]
+                video_frames.append(
+                    {
+                        "frame": fi,
+                        "time_s": round(t_vid, 4),
+                        "pose_id": pid,
+                        "sample_index": s_idx,
+                        "is_contact": is_contact[s_idx],
+                        "is_extreme": is_extreme[s_idx],
+                        **fmeta,
+                    }
+                )
 
-        pose_map["characters"][cname] = {
+        inbetween_counts[cname] = inb_frame_count
+        char_doc: dict[str, Any] = {
             "unique_pose_count": len(canonicals),
             "sampled_count": n_samples,
             "dedup_savings_pct": round((1.0 - len(canonicals) / max(1.0, float(n_samples))) * 100.0, 1),
+            "framegen_enabled": fg_enabled,
+            "inbetween_frame_count": inb_frame_count,
             "unique_poses": unique_pose_entries,
             "frames": video_frames,
         }
+        if fg_enabled:
+            char_doc["framegen_preset"] = fg_preset
+            char_doc["baseline_unique_pose_count"] = baseline_counts[cname]
+            char_doc["framegen_pose_reduction_pct"] = round(
+                max(0.0, (1.0 - len(canonicals) / max(1.0, float(baseline_counts[cname]))) * 100.0),
+                1,
+            )
+
+        pose_map["characters"][cname] = char_doc
         prompts_doc["characters"][cname] = char_prompts
 
     pose_map_path = dump_manifest(out_root / "pose_map.json", pose_map)
@@ -456,4 +583,7 @@ def run_pose_dedup(
         total_video_frames=total_video_frames,
         sampled_frames=n_samples,
         pose_map=pose_map,
+        framegen_enabled=fg_enabled,
+        inbetween_frame_counts=inbetween_counts,
+        baseline_pose_counts=baseline_counts,
     )
