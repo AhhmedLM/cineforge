@@ -12,6 +12,7 @@ import numpy as np
 from ..core.image_io import save_image
 from ..core.types import PoseSceneConfig
 from .camera3d import Camera3D
+from .light_blockout import draw_light_blockout_overlay, resolve_light_blockout
 from .rig_bridge import export_rig_from_pose
 from .skeleton import HumanoidSkeleton, PosedCharacter
 
@@ -27,6 +28,8 @@ class PoseRenderOutputs:
     depth: np.ndarray | None = None
     normal: np.ndarray | None = None
     silhouette: np.ndarray | None = None
+    light_blockout: np.ndarray | None = None
+    light_blockout_info: dict[str, Any] | None = None
     rig_data: dict[str, Any] | None = None
     saved_paths: dict[str, str] | None = None
 
@@ -568,7 +571,7 @@ def render_pose_scene(
 
     h, w = cam.height, cam.width
     req = set(config.outputs)
-    need_3d = bool(req & {"mannequin", "depth", "normal", "silhouette"})
+    need_3d = bool(req & {"mannequin", "depth", "normal", "silhouette", "light_blockout"})
 
     zbuf = np.full((h, w), np.inf, dtype=np.float32)
     nbuf = np.zeros((h, w, 3), dtype=np.float32)
@@ -584,11 +587,17 @@ def render_pose_scene(
                 _rasterize_ellipsoid(ell, cam, zbuf, nbuf, cbuf, mask)
 
     outputs = PoseRenderOutputs(posed_characters=posed_chars, camera=cam, saved_paths={})
+    effective_key_dir = (
+        config.light_blockout.resolved_world_dir()
+        if config.light_blockout is not None
+        else config.key_light_dir
+    )
+    if config.light_blockout is not None:
+        outputs.light_blockout_info = resolve_light_blockout(config.light_blockout, cam)
 
-    # 1. Mannequin studio render
-    if "mannequin" in req:
+    # 1. Mannequin studio render (also used as base for light_blockout pass)
+    if "mannequin" in req or "light_blockout" in req:
         bg_b, bg_g, bg_r = config.background_color[2], config.background_color[1], config.background_color[0]
-        # Subtle vertical studio gradient background
         grad = np.linspace(1.18, 0.78, h, dtype=np.float32)[:, None, None]
         bg = np.zeros((h, w, 3), dtype=np.float32)
         bg[:, :, 0] = bg_b
@@ -608,9 +617,9 @@ def render_pose_scene(
         _draw_ground_shadows(mannequin, posed_chars, cam)
 
         if np.any(mask):
-            key_c = _normalize(cam.world_dir_to_camera(np.array(config.key_light_dir, dtype=np.float64))).astype(np.float32)
+            key_c = _normalize(cam.world_dir_to_camera(np.array(effective_key_dir, dtype=np.float64))).astype(np.float32)
             fill_c = _normalize(np.array([-key_c[0], 0.35, 0.65], dtype=np.float64)).astype(np.float32)
-            view_dir = np.array([0.0, 0.0, -1.0], dtype=np.float32)  # toward camera in camera space (+Z depth)
+            view_dir = np.array([0.0, 0.0, -1.0], dtype=np.float32)
 
             nx, ny, nz = nbuf[:, :, 0], nbuf[:, :, 1], nbuf[:, :, 2]
             ndotl_key = np.clip(nx * key_c[0] + ny * key_c[1] + nz * key_c[2], 0.0, 1.0)
@@ -618,7 +627,6 @@ def render_pose_scene(
             ndotv = np.clip(nx * view_dir[0] + ny * view_dir[1] + nz * view_dir[2], 0.0, 1.0)
             rim = np.power(1.0 - ndotv, 2.5) * 0.28
 
-            # Warm key + cool fill + subtle rim + hemispherical ambient
             shade_b = 0.22 + 0.68 * ndotl_key * 0.94 + 0.26 * ndotl_fill * 1.10 + rim * 1.05
             shade_g = 0.21 + 0.68 * ndotl_key * 0.99 + 0.26 * ndotl_fill * 1.02 + rim * 1.02
             shade_r = 0.20 + 0.68 * ndotl_key * 1.06 + 0.26 * ndotl_fill * 0.92 + rim * 0.98
@@ -627,11 +635,18 @@ def render_pose_scene(
             shaded[:, :, 1] = cbuf[:, :, 1] * shade_g
             shaded[:, :, 2] = cbuf[:, :, 2] * shade_r
 
-            # Anti-aliased soft silhouette edge composite
             alpha_f = cv2.GaussianBlur(mask.astype(np.float32), (3, 3), 0.7)[:, :, None]
             mannequin_f = mannequin.astype(np.float32) * (1.0 - alpha_f) + shaded * alpha_f
             mannequin = np.clip(mannequin_f, 0, 255).astype(np.uint8)
-        outputs.mannequin = mannequin
+        if "mannequin" in req:
+            outputs.mannequin = mannequin
+        if "light_blockout" in req:
+            from ..core.types import LightBlockoutConfig
+
+            lb = config.light_blockout or LightBlockoutConfig(world_dir=effective_key_dir)
+            outputs.light_blockout = draw_light_blockout_overlay(mannequin, cam, lb)
+            if outputs.light_blockout_info is None:
+                outputs.light_blockout_info = resolve_light_blockout(lb, cam)
 
     # 2. OpenPose
     if "openpose" in req:
@@ -646,14 +661,13 @@ def render_pose_scene(
             z_max = float(np.max(valid_z))
             span = max(0.25, z_max - z_min)
             norm_d = np.clip(1.0 - (zbuf - z_min) / span, 0.0, 1.0)
-            # Reserve [35, 255] for foreground so character clearly separates from 0 background
             depth_img[mask] = np.clip(35.0 + norm_d[mask] * 220.0, 0, 255).astype(np.uint8)
         outputs.depth = cv2.cvtColor(depth_img, cv2.COLOR_GRAY2BGR)
 
     # 4. Normal map (OpenCV BGR encoding of RGB=(nx*0.5+0.5, ny*0.5+0.5, (-nz)*0.5+0.5))
     if "normal" in req:
         normal_bgr = np.zeros((h, w, 3), dtype=np.uint8)
-        normal_bgr[:, :, 0] = 255  # neutral background normal (0, 0, +1) -> R=128, G=128, B=255
+        normal_bgr[:, :, 0] = 255
         normal_bgr[:, :, 1] = 128
         normal_bgr[:, :, 2] = 128
         if np.any(mask):
@@ -682,7 +696,10 @@ def render_pose_scene(
 
     # 6. Auto-Rig Bridge JSON
     if "rig_json" in req:
-        outputs.rig_data = export_rig_from_pose(posed_chars, cam)
+        rig_data = export_rig_from_pose(posed_chars, cam)
+        if outputs.light_blockout_info is not None:
+            rig_data["light_blockout"] = outputs.light_blockout_info
+        outputs.rig_data = rig_data
 
     if out_dir is not None:
         out_path = Path(out_dir)
@@ -694,6 +711,7 @@ def render_pose_scene(
             ("depth", outputs.depth),
             ("normal", outputs.normal),
             ("silhouette", outputs.silhouette),
+            ("light_blockout", outputs.light_blockout),
         ):
             if img is not None:
                 p = save_image(out_path / f"{name}.png", img)

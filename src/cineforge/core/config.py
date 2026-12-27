@@ -14,6 +14,7 @@ from .types import (
     CharacterRigSpec,
     ColorGradeConfig,
     LensConfig,
+    LightBlockoutConfig,
     LightSpec,
     PoseCharacterSpec,
     PoseSceneConfig,
@@ -63,6 +64,14 @@ def resolve_path(value: str | None, base_dir: Path | None) -> str | None:
     return str((base_dir / p).resolve())
 
 
+def _tuple2(val: Any, default: tuple[float, float]) -> tuple[float, float]:
+    if val is None:
+        return default
+    if not isinstance(val, (list, tuple)) or len(val) != 2:
+        raise ValidationError(f"Expected 2-element vector, got {val!r}")
+    return (float(val[0]), float(val[1]))
+
+
 def _tuple3(val: Any, default: tuple[float, float, float]) -> tuple[float, float, float]:
     if val is None:
         return default
@@ -77,6 +86,71 @@ def _tuple3_int(val: Any, default: tuple[int, int, int]) -> tuple[int, int, int]
     if not isinstance(val, (list, tuple)) or len(val) != 3:
         raise ValidationError(f"Expected 3-element integer RGB tuple, got {val!r}")
     return (int(val[0]), int(val[1]), int(val[2]))
+
+
+def _parse_light_blockout(raw: dict[str, Any] | None) -> LightBlockoutConfig | None:
+    if not raw:
+        return None
+    if not isinstance(raw, dict):
+        raise ValidationError(f"light_blockout must be a mapping, got {raw!r}")
+    wdir_raw = raw.get("world_dir", raw.get("key_light_dir"))
+    wdir = _tuple3(wdir_raw, (0.55, 0.75, 0.65)) if wdir_raw is not None else None
+    az = raw.get("azimuth_deg")
+    return LightBlockoutConfig(
+        world_dir=wdir,
+        azimuth_deg=float(az) if az is not None else None,
+        elevation_deg=float(raw.get("elevation_deg", 42.0)),
+        color_kelvin=float(raw.get("color_kelvin", 4200.0)),
+        ambient_kelvin=float(raw.get("ambient_kelvin", 6500.0)),
+        intensity=float(raw.get("intensity", 0.85)),
+        ambient_intensity=float(raw.get("ambient_intensity", 0.42)),
+        rim_intensity=float(raw.get("rim_intensity", 0.55)),
+        shadow_opacity=float(raw.get("shadow_opacity", 0.36)),
+        shadow_softness=float(raw.get("shadow_softness", 16.0)),
+        show_arrow=bool(raw.get("show_arrow", True)),
+    )
+
+
+def _parse_color_grade(cg: dict[str, Any] | None, base_dir: Path | None) -> ColorGradeConfig:
+    cg = cg or {}
+    match_ref = resolve_path(cg.get("color_match_ref"), base_dir)
+    default_match_strength = 0.65 if match_ref else 0.0
+    return ColorGradeConfig(
+        tone_mapper=str(cg.get("tone_mapper", "aces")),
+        preset=cg.get("preset"),
+        lut_path=resolve_path(cg.get("lut_path"), base_dir),
+        lut_strength=float(cg.get("lut_strength", 1.0)),
+        exposure=float(cg.get("exposure", 0.0)),
+        contrast=float(cg.get("contrast", 1.0)),
+        saturation=float(cg.get("saturation", 1.0)),
+        lift=_tuple3(cg.get("lift"), (0.0, 0.0, 0.0)),
+        gamma=_tuple3(cg.get("gamma"), (1.0, 1.0, 1.0)),
+        gain=_tuple3(cg.get("gain"), (1.0, 1.0, 1.0)),
+        halation_strength=float(cg.get("halation_strength", 0.0)),
+        halation_threshold=float(cg.get("halation_threshold", 0.78)),
+        halation_radius=float(cg.get("halation_radius", 18.0)),
+        grain_strength=float(cg.get("grain_strength", 0.0)),
+        grain_size=float(cg.get("grain_size", 1.2)),
+        color_match_ref=match_ref,
+        color_match_strength=float(cg.get("color_match_strength", default_match_strength)),
+        keyframes=dict(cg.get("keyframes", {}) or {}),
+    )
+
+
+def _parse_lens(ld_cfg: dict[str, Any] | None) -> LensConfig:
+    ld_cfg = ld_cfg or {}
+    return LensConfig(
+        vignette_strength=float(ld_cfg.get("vignette_strength", 0.14)),
+        vignette_softness=float(ld_cfg.get("vignette_softness", 0.65)),
+        handheld_amp_px=float(ld_cfg.get("handheld_amp_px", 0.0)),
+        handheld_freq_hz=float(ld_cfg.get("handheld_freq_hz", 0.65)),
+        handheld_seed=int(ld_cfg.get("handheld_seed", 101)),
+        breathing_amp=float(ld_cfg.get("breathing_amp", 0.0)),
+        dof_enabled=bool(ld_cfg.get("dof_enabled", False)),
+        focus_depth=float(ld_cfg.get("focus_depth", 0.5)),
+        dof_aperture=float(ld_cfg.get("dof_aperture", 0.0)),
+        keyframes=dict(ld_cfg.get("keyframes", {}) or {}),
+    )
 
 
 def parse_pose_scene(data: dict[str, Any]) -> PoseSceneConfig:
@@ -100,6 +174,11 @@ def parse_pose_scene(data: dict[str, Any]) -> PoseSceneConfig:
         raise ValidationError("Pose manifest must specify at least one character in 'characters'")
     characters: list[PoseCharacterSpec] = []
     for idx, c in enumerate(chars_raw):
+        lock_raw = c.get("lock_feet_to_ground", True)
+        if isinstance(lock_raw, str):
+            lock_val: bool | str = lock_raw.strip().lower()
+        else:
+            lock_val = bool(lock_raw)
         characters.append(
             PoseCharacterSpec(
                 name=str(c.get("name", f"character_{idx + 1}")),
@@ -110,26 +189,43 @@ def parse_pose_scene(data: dict[str, Any]) -> PoseSceneConfig:
                 height_m=float(c.get("height_m", 1.75)),
                 joint_rotations=dict(c.get("joint_rotations", {}) or {}),
                 ik_targets=dict(c.get("ik_targets", {}) or {}),
-                lock_feet_to_ground=bool(c.get("lock_feet_to_ground", True)),
+                lock_feet_to_ground=lock_val,
+                keyframes=dict(c.get("keyframes", {}) or {}),
+                contacts=list(c.get("contacts", []) or []),
             )
         )
 
     outputs = list(
         data.get("outputs", ["mannequin", "openpose", "depth", "normal", "silhouette", "rig_json"])
     )
+    lb = _parse_light_blockout(data.get("light_blockout"))
+    kld = lb.resolved_world_dir() if (lb is not None and "key_light_dir" not in data) else _tuple3(
+        data.get("key_light_dir"), (0.55, 0.75, 0.65)
+    )
+    cam_kf = dict(data.get("camera_keyframes", cam_d.get("keyframes", {})) or {})
+
     return PoseSceneConfig(
         camera=camera,
         characters=characters,
         outputs=outputs,
-        key_light_dir=_tuple3(data.get("key_light_dir"), (0.55, 0.75, 0.65)),
+        key_light_dir=kld,
+        light_blockout=lb,
         show_ground_grid=bool(data.get("show_ground_grid", True)),
         grid_extent_m=float(data.get("grid_extent_m", 4.0)),
         grid_step_m=float(data.get("grid_step_m", 0.5)),
         background_color=_tuple3_int(data.get("background_color"), (24, 26, 30)),
+        duration=float(data.get("duration", 0.0)),
+        fps=int(data.get("fps", 24)),
+        fps_sample=int(data.get("fps_sample", 12)),
+        camera_keyframes=cam_kf,
     )
 
 
-def parse_shot_config(data: dict[str, Any], base_dir: Path | None = None) -> ShotConfig:
+def parse_shot_config(
+    data: dict[str, Any],
+    base_dir: Path | None = None,
+    load_external_rigs: bool = True,
+) -> ShotConfig:
     """Hydrate a ShotConfig from a raw YAML/JSON dictionary."""
     if "duration" not in data:
         raise ValidationError("Shot manifest requires 'duration' (seconds)")
@@ -138,30 +234,41 @@ def parse_shot_config(data: dict[str, Any], base_dir: Path | None = None) -> Sho
 
     characters: list[CharacterRigSpec] = []
     for idx, c in enumerate(data.get("characters", []) or []):
-        if "char_rgba" not in c:
-            raise ValidationError(f"Character #{idx + 1} missing required 'char_rgba' path")
+        pose_map_path = resolve_path(c.get("pose_map"), base_dir)
+        if "char_rgba" not in c and not pose_map_path:
+            raise ValidationError(
+                f"Character #{idx + 1} requires either 'char_rgba' path or 'pose_map' path"
+            )
         rig_data = c.get("rig", {})
         if isinstance(rig_data, str):
             rig_path = resolve_path(rig_data, base_dir)
             assert rig_path is not None
-            rig_data = load_manifest(rig_path)
-            # If auto-rig json contains top-level 'characters', extract matching or first
-            if "characters" in rig_data and isinstance(rig_data["characters"], dict):
-                cname = c.get("name")
-                if cname and cname in rig_data["characters"]:
-                    rig_data = rig_data["characters"][cname]
-                else:
-                    rig_data = next(iter(rig_data["characters"].values()))
+            if load_external_rigs:
+                rig_data = load_manifest(rig_path)
+                if "characters" in rig_data and isinstance(rig_data["characters"], dict):
+                    cname = c.get("name")
+                    if cname and cname in rig_data["characters"]:
+                        rig_data = rig_data["characters"][cname]
+                    else:
+                        rig_data = next(iter(rig_data["characters"].values()))
+            else:
+                rig_data = {}
 
         visemes = {
             k: str(resolve_path(v, base_dir))
             for k, v in (c.get("visemes", {}) or {}).items()
             if v is not None
         }
+        pose_images = {
+            str(k): str(resolve_path(v, base_dir))
+            for k, v in (c.get("pose_images", {}) or {}).items()
+            if v is not None
+        }
+        gy = c.get("ground_y")
         characters.append(
             CharacterRigSpec(
                 name=str(c.get("name", f"character_{idx + 1}")),
-                char_rgba=str(resolve_path(c["char_rgba"], base_dir)),
+                char_rgba=str(resolve_path(c["char_rgba"], base_dir)) if c.get("char_rgba") else "",
                 master=resolve_path(c.get("master", data.get("master")), base_dir),
                 z_depth=float(c.get("z_depth", 0.5)),
                 rig=dict(rig_data or {}),
@@ -176,6 +283,13 @@ def parse_shot_config(data: dict[str, Any], base_dir: Path | None = None) -> Sho
                 normal_map=resolve_path(c.get("normal_map"), base_dir),
                 pose_depth_map=resolve_path(c.get("pose_depth_map"), base_dir),
                 pose_normal_map=resolve_path(c.get("pose_normal_map"), base_dir),
+                pose_map=pose_map_path,
+                poses_dir=resolve_path(c.get("poses_dir"), base_dir),
+                pose_images=pose_images,
+                ground_y=float(gy) if gy is not None else None,
+                casts_shadow=bool(c.get("casts_shadow", True)),
+                contact_socket_mode=str(c.get("contact_socket_mode", "x_only")),
+                motion_blur=dict(c.get("motion_blur", {}) or {}),
             )
         )
 
@@ -184,6 +298,19 @@ def parse_shot_config(data: dict[str, Any], base_dir: Path | None = None) -> Sho
         if "image" not in p:
             raise ValidationError(f"Prop #{idx + 1} missing required 'image' path")
         off = p.get("offset", (0.0, 0.0))
+        piv = p.get("pivot")
+        hinged_raw = p.get("hinged")
+        hinged_cfg = dict(hinged_raw) if isinstance(hinged_raw, dict) else None
+        if hinged_cfg and hinged_cfg.get("edge_texture"):
+            hinged_cfg["edge_texture"] = resolve_path(hinged_cfg["edge_texture"], base_dir)
+        prop_kf = dict(p.get("keyframes", {}) or {})
+        # Also allow keyframes nested inside motion.keyframes for ergonomics
+        pm_raw = dict(p.get("motion", {}) or {})
+        if isinstance(pm_raw.get("keyframes"), dict):
+            merged_kf = dict(pm_raw["keyframes"])
+            merged_kf.update(prop_kf)
+            prop_kf = merged_kf
+        pgy = p.get("ground_y")
         props.append(
             PropLayerSpec(
                 name=str(p.get("name", f"prop_{idx + 1}")),
@@ -191,7 +318,15 @@ def parse_shot_config(data: dict[str, Any], base_dir: Path | None = None) -> Sho
                 z_depth=float(p.get("z_depth", 0.25)),
                 opacity=float(p.get("opacity", 1.0)),
                 offset=(float(off[0]), float(off[1])),
-                motion=dict(p.get("motion", {}) or {}),
+                scale=float(p.get("scale", 1.0)),
+                rotation_deg=float(p.get("rotation_deg", 0.0)),
+                pivot=_tuple2(piv, (0.0, 0.0)) if piv is not None else None,
+                casts_shadow=bool(p.get("casts_shadow", False)),
+                ground_y=float(pgy) if pgy is not None else None,
+                motion=pm_raw,
+                keyframes=prop_kf,
+                hinged=hinged_cfg,
+                motion_blur=dict(p.get("motion_blur", {}) or {}),
                 depth_map=resolve_path(p.get("depth_map"), base_dir),
                 normal_map=resolve_path(p.get("normal_map"), base_dir),
             )
@@ -200,10 +335,17 @@ def parse_shot_config(data: dict[str, Any], base_dir: Path | None = None) -> Sho
     lights: list[LightSpec] = []
     for ld in data.get("lights", []) or []:
         rgb = ld.get("color_rgb")
+        sh_rgb = ld.get("shadow_color_rgb")
+        portal_q = ld.get("portal_quad")
         lights.append(
             LightSpec(
                 kind=str(ld.get("kind", "directional")),
-                color_kelvin=None if ld.get("color_kelvin") is None and rgb is not None else float(ld.get("color_kelvin", 5600.0)),
+                name=ld.get("name"),
+                color_kelvin=(
+                    None
+                    if ld.get("color_kelvin") is None and rgb is not None
+                    else float(ld.get("color_kelvin", 5600.0))
+                ),
                 color_rgb=_tuple3(rgb, (1.0, 1.0, 1.0)) if rgb is not None else None,
                 intensity=float(ld.get("intensity", 1.0)),
                 direction=_tuple3(ld.get("direction"), (0.45, 0.65, 0.60)),
@@ -218,43 +360,20 @@ def parse_shot_config(data: dict[str, Any], base_dir: Path | None = None) -> Sho
                 cast_shadow=bool(ld.get("cast_shadow", False)),
                 shadow_opacity=float(ld.get("shadow_opacity", 0.38)),
                 shadow_softness=float(ld.get("shadow_softness", 18.0)),
+                shadow_color_rgb=_tuple3(sh_rgb, (0.0, 0.0, 0.0)) if sh_rgb is not None else None,
                 volumetric=float(ld.get("volumetric", 0.0)),
                 rim_power=float(ld.get("rim_power", 2.6)),
                 rim_preserve_lines=bool(ld.get("rim_preserve_lines", True)),
+                keyframes=dict(ld.get("keyframes", {}) or {}),
+                portal_quad=[[float(pt[0]), float(pt[1])] for pt in portal_q] if portal_q else None,
+                sweep_anchor=ld.get("sweep_anchor", ld.get("light_sweep_anchor")),
+                sweep_side=str(ld.get("sweep_side", "left")),
+                sweep_softness_px=float(ld.get("sweep_softness_px", 28.0)),
             )
         )
 
-    cg = data.get("color_grade", {}) or {}
-    color_grade = ColorGradeConfig(
-        tone_mapper=str(cg.get("tone_mapper", "aces")),
-        preset=cg.get("preset"),
-        lut_path=resolve_path(cg.get("lut_path"), base_dir),
-        lut_strength=float(cg.get("lut_strength", 1.0)),
-        exposure=float(cg.get("exposure", 0.0)),
-        contrast=float(cg.get("contrast", 1.0)),
-        saturation=float(cg.get("saturation", 1.0)),
-        lift=_tuple3(cg.get("lift"), (0.0, 0.0, 0.0)),
-        gamma=_tuple3(cg.get("gamma"), (1.0, 1.0, 1.0)),
-        gain=_tuple3(cg.get("gain"), (1.0, 1.0, 1.0)),
-        halation_strength=float(cg.get("halation_strength", 0.0)),
-        halation_threshold=float(cg.get("halation_threshold", 0.78)),
-        halation_radius=float(cg.get("halation_radius", 18.0)),
-        grain_strength=float(cg.get("grain_strength", 0.0)),
-        grain_size=float(cg.get("grain_size", 1.2)),
-    )
-
-    ld_cfg = data.get("lens", {}) or {}
-    lens = LensConfig(
-        vignette_strength=float(ld_cfg.get("vignette_strength", 0.14)),
-        vignette_softness=float(ld_cfg.get("vignette_softness", 0.65)),
-        handheld_amp_px=float(ld_cfg.get("handheld_amp_px", 0.0)),
-        handheld_freq_hz=float(ld_cfg.get("handheld_freq_hz", 0.65)),
-        handheld_seed=int(ld_cfg.get("handheld_seed", 101)),
-        breathing_amp=float(ld_cfg.get("breathing_amp", 0.0)),
-        dof_enabled=bool(ld_cfg.get("dof_enabled", False)),
-        focus_depth=float(ld_cfg.get("focus_depth", 0.5)),
-        dof_aperture=float(ld_cfg.get("dof_aperture", 0.0)),
-    )
+    color_grade = _parse_color_grade(data.get("color_grade"), base_dir)
+    lens = _parse_lens(data.get("lens"))
 
     au = data.get("audio", {}) or {}
     dialogue_tracks = []
@@ -268,18 +387,39 @@ def parse_shot_config(data: dict[str, Any], base_dir: Path | None = None) -> Sho
         st_copy = dict(st)
         if "path" in st_copy:
             st_copy["path"] = resolve_path(st_copy["path"], base_dir)
+        elif "sample" in st_copy:
+            st_copy["sample"] = resolve_path(st_copy["sample"], base_dir)
         sfx_tracks.append(st_copy)
+    foley_events = []
+    for fe in au.get("foley_events", []) or []:
+        fe_copy = dict(fe)
+        if "sample" in fe_copy:
+            fe_copy["sample"] = resolve_path(fe_copy["sample"], base_dir)
+        elif "path" in fe_copy:
+            fe_copy["path"] = resolve_path(fe_copy["path"], base_dir)
+        foley_events.append(fe_copy)
 
     audio = AudioConfig(
         dialogue_tracks=dialogue_tracks,
         ambience_kind=au.get("ambience_kind"),
         ambience_gain=float(au.get("ambience_gain", 1.0)),
         sfx_tracks=sfx_tracks,
+        foley_events=foley_events,
         sample_rate=int(au.get("sample_rate", 44100)),
+        channels=int(au.get("channels", 1)),
         target_lufs=float(au.get("target_lufs", -16.0)),
         aac_bitrate=str(au.get("aac_bitrate", "192k")),
         duck_ambience_db=float(au.get("duck_ambience_db", -4.0)),
+        soft_knee_compressor=dict(au.get("soft_knee_compressor", {}) or {}),
+        loudnorm_mode=str(au.get("loudnorm_mode", "two_pass")),
+        auto_level_transients=bool(au.get("auto_level_transients", False)),
+        dynamic_jump_warn_db=float(au.get("dynamic_jump_warn_db", 20.0)),
+        skip_loudnorm=bool(au.get("skip_loudnorm", False)),
     )
+
+    lb = _parse_light_blockout(data.get("light_blockout"))
+    exp_ld = data.get("expected_light_dir")
+    exp_ld_tuple = _tuple3(exp_ld, (0.55, 0.75, 0.65)) if exp_ld is not None else None
 
     shot = ShotConfig(
         duration=float(data["duration"]),
@@ -300,10 +440,13 @@ def parse_shot_config(data: dict[str, Any], base_dir: Path | None = None) -> Sho
         props=props,
         camera_motion=dict(data.get("camera_motion", {}) or {}),
         lights=lights,
+        light_blockout=lb,
         lighting_strength=float(data.get("lighting_strength", 1.0)),
+        depth_composite=bool(data.get("depth_composite", False)),
         color_grade=color_grade,
         lens=lens,
         audio=audio,
+        expected_light_dir=exp_ld_tuple,
     )
     shot.validate()
     return shot
@@ -321,10 +464,23 @@ def parse_sequence_config(data: dict[str, Any], base_dir: Path | None = None) ->
         shots.append(e)
     if not shots:
         raise ValidationError("Sequence manifest must contain at least one shot in 'shots'")
+
+    # Support either `color_lock:` or `shot_grade:` alias
+    cl_raw = data.get("color_lock") or data.get("shot_grade")
+    color_lock = _parse_color_grade(cl_raw, base_dir) if cl_raw else None
+    ll_raw = data.get("lens_lock")
+    lens_lock = _parse_lens(ll_raw) if ll_raw else None
+    lb = _parse_light_blockout(data.get("light_blockout"))
+
     return SequenceConfig(
         shots=shots,
         ambience_spans=list(data.get("ambience_spans", []) or []),
+        color_lock=color_lock,
+        lens_lock=lens_lock,
+        light_blockout=lb,
         target_lufs=float(data.get("target_lufs", -16.0)),
+        loudnorm_mode=str(data.get("loudnorm_mode", "two_pass")),
+        channels=int(data.get("channels", 1)),
         crf=int(data.get("crf", 15)),
         preset=str(data.get("preset", "medium")),
         fps=int(data.get("fps", 24)),

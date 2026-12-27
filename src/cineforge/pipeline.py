@@ -1,7 +1,8 @@
-"""End-to-end CineForge v7.0 shot rendering pipeline."""
+"""End-to-end CineForge v8.0 shot rendering pipeline (rig2d + pose_map cel-swap + HingedPlane + animated 3D lighting)."""
 
 from __future__ import annotations
 
+import math
 import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -11,21 +12,29 @@ from typing import Any
 
 import numpy as np
 
-from .audio.mixer import mix_audio_tracks, mux_video_and_audio
+from .audio.mixer import AudioDiagnostics, mix_audio_tracks, mux_video_and_audio
 from .cinema.color import CinemaColorPipeline
-from .cinema.lens import apply_lens_effects, breathing_zoom, handheld_offset
-from .cinema.motion import KeyframeTrack, ease_value
+from .cinema.lens import apply_lens_effects, breathing_zoom, evaluate_lens_at, handheld_offset
+from .cinema.motion import KeyframeTrack, SpringDamper, ease_value
+from .core.config import load_manifest
 from .core.image_io import (
     AlignmentResult,
     load_bgr,
     load_grayscale,
     load_rgba,
     preserve_contact_shadow,
+    transform_rgba,
 )
-from .core.types import RenderError, ShotConfig
+from .core.types import CharacterRigSpec, LightSpec, PropLayerSpec, RenderError, ShotConfig
+from .pose3d.camera3d import Camera3D
+from .pose3d.light_blockout import resolve_light_blockout
 from .qa.inspector import QAReport, inspect_video
 from .rig2d.hierarchy import HierarchicalCharacterRig
+from .rig2d.mesh_deform import apply_sway_deform
+from .rig2d.sprite_align import apply_contact_socket
 from .scene3d.compositor import Scene3DCompositor, SceneLayer
+from .scene3d.hinged import HingedPlane
+from .scene3d.lighting import evaluate_lights_at
 from .scene3d.maps import estimate_background_maps, estimate_character_maps
 
 
@@ -40,7 +49,141 @@ class RenderShotResult:
     fps: int
     has_audio: bool
     alignment_metrics: dict[str, dict[str, AlignmentResult]] = field(default_factory=dict)
+    audio_diagnostics: AudioDiagnostics | None = None
     qa_report: QAReport | None = None
+
+
+class _PoseMapCharacterPlayer:
+    """
+    Plays back a rig-driven `pose_map.json` / `pose_map_aligned.json` character sequence with:
+      - Per-pose RGBA sprites + matched per-pose Depth/Normal maps
+      - Smooth root/head translation + spring-damped bob_y
+      - Hybrid cloth/breathing micro-sway on held frames
+      - Automatic physical `contact_socket` snapping (x_only | rigid_2d | tps_micro_reach)
+    """
+
+    def __init__(
+        self,
+        spec: CharacterRigSpec,
+        canvas_size: tuple[int, int],
+        fps: int,
+    ) -> None:
+        self.spec = spec
+        self.w, self.h = int(canvas_size[0]), int(canvas_size[1])
+        self.fps = max(1, int(fps))
+        assert spec.pose_map is not None
+        pm_path = Path(spec.pose_map)
+        pm = load_manifest(pm_path)
+        chars_map = pm.get("characters") or {}
+        if spec.name in chars_map:
+            cdata = chars_map[spec.name]
+        elif chars_map:
+            cdata = next(iter(chars_map.values()))
+        else:
+            raise RenderError(f"No character entries found in pose_map '{pm_path}'")
+
+        self.unique_meta: dict[str, dict[str, Any]] = cdata.get("unique_poses") or {}
+        self.frames: list[dict[str, Any]] = cdata.get("frames") or []
+        self.poses: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        self._bob_spring = SpringDamper(value=0.0, velocity=0.0, stiffness=52.0, damping=10.5)
+        self._prev_xy: tuple[float, float] | None = None
+
+        search_roots: list[Path] = []
+        if spec.poses_dir:
+            search_roots.append(Path(spec.poses_dir))
+        search_roots.extend([pm_path.parent / spec.name, pm_path.parent])
+
+        for pid, pinfo in self.unique_meta.items():
+            png_path: Path | None = None
+            if pid in spec.pose_images:
+                png_path = Path(spec.pose_images[pid])
+            elif pinfo.get("aligned_rgba") and Path(pinfo["aligned_rgba"]).exists():
+                png_path = Path(pinfo["aligned_rgba"])
+            else:
+                for root in search_roots:
+                    for cand in (root / f"{pid}.png", root / spec.name / f"{pid}.png"):
+                        if cand.exists():
+                            png_path = cand
+                            break
+                    if png_path is not None:
+                        break
+            if png_path is None:
+                continue
+
+            rgba = load_rgba(png_path, expected_size=(self.w, self.h))
+            refs = pinfo.get("references") or {}
+            pd = load_grayscale(refs["depth"], expected_size=(self.w, self.h)) if refs.get("depth") and Path(refs["depth"]).exists() else None
+            pn = load_bgr(refs["normal"], expected_size=(self.w, self.h)) if refs.get("normal") and Path(refs["normal"]).exists() else None
+            d_map, n_map = estimate_character_maps(rgba, pose_depth=pd, pose_normal=pn)
+            self.poses[pid] = (rgba, d_map, n_map)
+
+        if not self.poses:
+            raise RenderError(
+                f"Character '{spec.name}' using pose_map '{pm_path}' could not locate any pose PNG files "
+                f"(checked poses_dir={spec.poses_dir!r} and aligned_rgba entries)"
+            )
+        self._default_pid = next(iter(self.poses))
+
+    def render_frame_layer(
+        self,
+        fi: int,
+        t: float,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float | None, tuple[float, float]]:
+        """Return (rgba, depth_map, normal_map, ground_y, velocity_px_per_frame)."""
+        finfo = self.frames[min(fi, len(self.frames) - 1)] if self.frames else {}
+        pid = str(finfo.get("pose_id", self._default_pid))
+        if pid not in self.poses:
+            pid = self._default_pid
+        base_rgba, base_d, base_n = self.poses[pid]
+        pinfo = self.unique_meta.get(pid, {})
+
+        # Compute delta shift from canonical pose anchor to current frame's smoothly animated anchor
+        ref_cx = float(pinfo.get("aligned_head_cx", pinfo.get("head_cx", self.w * 0.5)))
+        ref_fy = float(pinfo.get("aligned_foot_y", pinfo.get("foot_y", self.h * 0.88)))
+        cur_cx = float(finfo.get("head_cx", ref_cx))
+        cur_fy = float(finfo.get("foot_y", ref_fy))
+
+        dx = cur_cx - ref_cx
+        raw_dy = cur_fy - ref_fy
+        # Optional height-proportional spring bob_y (e.g. for running cadence)
+        bob_scale = float(self.spec.motion.get("bob_scale", 1.0))
+        dy = self._bob_spring.step(raw_dy * bob_scale, 1.0 / float(self.fps))
+
+        if abs(dx) > 0.25 or abs(dy) > 0.25:
+            rgba = transform_rgba(base_rgba, (self.w * 0.5, self.h * 0.5), tx=dx, ty=dy)
+        else:
+            rgba = base_rgba.copy()
+
+        # Automatic physical Contact Socket alignment (e.g. hand gripping rival shoulder)
+        sockets = finfo.get("contact_sockets") or []
+        if sockets and self.spec.contact_socket_mode.lower() not in {"off", "none"}:
+            sock = sockets[0]
+            if "source_xy" in sock and "target_xy" in sock:
+                rgba = apply_contact_socket(
+                    rgba,
+                    source_xy=(float(sock["source_xy"][0]), float(sock["source_xy"][1])),
+                    target_xy=(float(sock["target_xy"][0]), float(sock["target_xy"][1])),
+                    mode=self.spec.contact_socket_mode,
+                    foot_y=cur_fy,
+                    waist_pivot=tuple(finfo["waist_pivot"]) if "waist_pivot" in finfo else None,
+                )
+
+        # Hybrid micro-life sway on held frames when mesh_deform is enabled
+        if self.spec.mesh_deform.get("enabled", False):
+            sway_amp = float(self.spec.mesh_deform.get("sway_px", 3.0))
+            sway_hz = float(self.spec.mesh_deform.get("sway_hz", 0.38))
+            sway = sway_amp * math.sin(2.0 * math.pi * sway_hz * t)
+            rgba = apply_sway_deform(rgba, sway_x_px=sway, anchor_y=cur_fy)
+
+        # Track per-frame velocity for optional directional motion blur
+        if self._prev_xy is None:
+            vel = (0.0, 0.0)
+        else:
+            vel = (cur_cx - self._prev_xy[0], cur_fy - self._prev_xy[1])
+        self._prev_xy = (cur_cx, cur_fy)
+
+        ground_y = self.spec.ground_y if self.spec.ground_y is not None else cur_fy
+        return rgba, base_d, base_n, ground_y, vel
 
 
 def _eval_cam_param(
@@ -61,23 +204,79 @@ def _eval_cam_param(
     return v0 + (v1 - v0) * ease
 
 
+def _build_prop_tracks(pspec: PropLayerSpec) -> dict[str, KeyframeTrack]:
+    return {
+        k: KeyframeTrack(v)
+        for k, v in (pspec.keyframes or {}).items()
+        if isinstance(v, list) and v and not isinstance(v[0].get("v"), (list, tuple))
+    }
+
+
+def _resolve_shot_lights(shot_cfg: ShotConfig) -> tuple[list[LightSpec], tuple[float, float, float] | None]:
+    """Use explicit shot lights, or synthesize them from light_blockout when lights list is empty."""
+    lights = list(shot_cfg.lights)
+    expected_dir = shot_cfg.expected_light_dir
+
+    if shot_cfg.light_blockout is not None:
+        from .core.types import Camera3DConfig
+
+        cam = Camera3D(Camera3DConfig(width=shot_cfg.width, height=shot_cfg.height))
+        lb_info = resolve_light_blockout(shot_cfg.light_blockout, cam)
+        if expected_dir is None:
+            cd = lb_info["camera_space_dir"]
+            expected_dir = (float(cd[0]), float(cd[1]), float(cd[2]))
+        if not lights:
+            for ld in lb_info["shot_lights"]:
+                lights.append(
+                    LightSpec(
+                        kind=str(ld["kind"]),
+                        color_kelvin=float(ld["color_kelvin"]),
+                        intensity=float(ld["intensity"]),
+                        direction=tuple(float(x) for x in ld.get("direction", (0.45, 0.65, 0.60))),  # type: ignore[arg-type]
+                        cast_shadow=bool(ld.get("cast_shadow", False)),
+                        shadow_opacity=float(ld.get("shadow_opacity", 0.36)),
+                        shadow_softness=float(ld.get("shadow_softness", 16.0)),
+                        rim_preserve_lines=bool(ld.get("rim_preserve_lines", True)),
+                    )
+                )
+    return lights, expected_dir
+
+
 def render_shot(
     shot_cfg: ShotConfig,
     out_mp4: str | Path,
     qa_dir: str | Path | None = None,
     qa_frames: int = 12,
+    preview: bool = False,
 ) -> RenderShotResult:
     """
-    Render a complete CineForge v7.0 shot:
+    Render a complete CineForge v8.0 shot:
       1. Preserves artist ground-contact shadows from master onto clean background.
-      2. Builds hierarchical 2D rigs (+ MLS mesh deform & ECC-aligned visemes) for all characters.
-      3. Synthesizes or loads hybrid 3D Depth/Normal maps for background, characters, and props.
-      4. Composites Z-sorted 2.5D/3D scene with parallax camera, 3D lighting, cast shadows & shafts.
-      5. Applies Custom Cinematic Library (ACES/AgX, LUTs, halation, film grain, lens vignette/handheld).
-      6. Encodes crisp H.264 CRF 15 (+faststart) and muxes mastered -16 LUFS audio automatically.
-      7. Optionally generates Visual QA contact sheet + JSON diagnostics report.
+      2. Supports both hierarchical 2D rigs (`rig2d`) and Rig-Driven `pose_map.json` cel-swap
+         characters with automatic `contact_socket` alignment and per-pose Depth/Normal maps.
+      3. Evaluates animated `props:` keyframes, `HingedPlane` perspective swings (with 3D edge
+         thickness & dynamic normals), directional motion blur, and `light_sweep_anchor` portals.
+      4. Composites Z-sorted (or per-pixel `depth_composite`) 2.5D/3D scene with parallax camera,
+         thread-safe animated 3D lights, synced cast shadows, and volumetric shafts.
+      5. Applies Custom Cinematic Library (CIE-Lab color_match_ref, ACES/AgX, LUTs, halation,
+         grain, keyframed lens optics).
+      6. Mixes dialogues, Foley events, soft-knee compressor, and 2-pass linear -16 LUFS mastering.
+      7. Optionally generates Visual & Audio QA contact sheet + JSON diagnostics report.
     """
     shot_cfg.validate()
+    out_w = shot_cfg.width
+    out_h = shot_cfg.height
+    out_fps = shot_cfg.fps
+    out_crf = shot_cfg.crf
+    out_preset = shot_cfg.preset
+    if preview:
+        scale_p = min(1.0, 960.0 / max(1.0, float(out_w)))
+        out_w = max(160, int(round(out_w * scale_p)) & ~1)
+        out_h = max(90, int(round(out_h * scale_p)) & ~1)
+        out_fps = min(out_fps, 12)
+        out_crf = max(out_crf, 22)
+        out_preset = "ultrafast"
+
     out_path = Path(out_mp4)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -114,14 +313,22 @@ def render_shot(
         normal_map=bg_normal,
     )
 
-    total_frames = max(1, int(round(shot_cfg.duration * shot_cfg.fps)))
+    total_frames = max(1, int(round(shot_cfg.duration * out_fps)))
 
-    # Initialize character rigs and character depth/normal maps
-    char_entries: list[tuple[HierarchicalCharacterRig, float, np.ndarray, np.ndarray]] = []
+    # Initialize character rigs (both rig2d puppets AND pose_map cel-swap players)
+    char_entries: list[tuple[str, Any, CharacterRigSpec, np.ndarray | None, np.ndarray | None]] = []
     alignment_metrics: dict[str, dict[str, AlignmentResult]] = {}
     char_dialogues: list[tuple[str, float]] = []
 
     for cspec in shot_cfg.characters:
+        if cspec.audio:
+            char_dialogues.append((cspec.audio, cspec.lead_in))
+
+        if cspec.pose_map:
+            player = _PoseMapCharacterPlayer(cspec, canvas_size=(src_w, src_h), fps=out_fps)
+            char_entries.append(("pose_map", player, cspec, None, None))
+            continue
+
         c_rgba = load_rgba(cspec.char_rgba, expected_size=(src_w, src_h))
         c_master = (
             load_bgr(cspec.master, expected_size=(src_w, src_h))
@@ -133,12 +340,10 @@ def render_shot(
             char_rgba=c_rgba,
             master_bgr=c_master,
             total_frames=total_frames,
-            fps=shot_cfg.fps,
+            fps=out_fps,
         )
         if rig.facial.alignment_metrics:
             alignment_metrics[cspec.name] = rig.facial.alignment_metrics
-        if cspec.audio:
-            char_dialogues.append((cspec.audio, cspec.lead_in))
 
         c_ext_d = load_grayscale(cspec.depth_map, expected_size=(src_w, src_h)) if cspec.depth_map else None
         c_ext_n = load_bgr(cspec.normal_map, expected_size=(src_w, src_h)) if cspec.normal_map else None
@@ -151,22 +356,36 @@ def render_shot(
             external_depth=c_ext_d,
             external_normal=c_ext_n,
         )
-        char_entries.append((rig, cspec.z_depth, c_depth, c_normal))
+        char_entries.append(("rig2d", rig, cspec, c_depth, c_normal))
 
-    # Pre-load prop layers
-    prop_entries: list[tuple[Any, np.ndarray, np.ndarray, np.ndarray]] = []
+    # Pre-load prop layers, keyframe tracks, and HingedPlane controllers
+    prop_entries: list[tuple[PropLayerSpec, np.ndarray, np.ndarray, np.ndarray, dict[str, KeyframeTrack], HingedPlane | None]] = []
     for pspec in shot_cfg.props:
         p_rgba = load_rgba(pspec.image, expected_size=(src_w, src_h))
         p_ext_d = load_grayscale(pspec.depth_map, expected_size=(src_w, src_h)) if pspec.depth_map else None
         p_ext_n = load_bgr(pspec.normal_map, expected_size=(src_w, src_h)) if pspec.normal_map else None
         p_depth, p_normal = estimate_character_maps(p_rgba, external_depth=p_ext_d, external_normal=p_ext_n)
-        prop_entries.append((pspec, p_rgba, p_depth, p_normal))
+        p_tracks = _build_prop_tracks(pspec)
+        hinged_obj: HingedPlane | None = None
+        if pspec.hinged:
+            edge_tex = load_bgr(pspec.hinged["edge_texture"]) if pspec.hinged.get("edge_texture") else None
+            hinged_obj = HingedPlane(
+                src_rgba=p_rgba,
+                cfg=pspec.hinged,
+                canvas_size=(src_w, src_h),
+                edge_texture_bgr=edge_tex,
+                fallback_keyframes=pspec.keyframes,
+            )
+        prop_entries.append((pspec, p_rgba, p_depth, p_normal, p_tracks, hinged_obj))
+
+    base_lights, expected_light_dir = _resolve_shot_lights(shot_cfg)
+    has_dynamic_lights = any(bool(lt.keyframes) for lt in base_lights)
 
     # Compositor & Cinema pipelines
     compositor = Scene3DCompositor(
-        width=shot_cfg.width,
-        height=shot_cfg.height,
-        lights=shot_cfg.lights,
+        width=out_w,
+        height=out_h,
+        lights=base_lights,
         lighting_strength=shot_cfg.lighting_strength,
         backend=shot_cfg.backend,
     )
@@ -177,69 +396,138 @@ def render_shot(
     cam_tracks = {
         k: KeyframeTrack(v) for k, v in cam_kf_raw.items() if isinstance(v, list)
     }
-    cam_ease_kind = str(cam_cfg.get("ease", "ease_in_out"))
-    parallax_strength = float(cam_cfg.get("parallax", 0.35))
+    cam_ease_kind = cam_cfg.get("ease", "ease_in_out")
+    base_parallax = float(cam_cfg.get("parallax", 0.35))
     c0 = cam_cfg.get("c0", (0.50, 0.50))
     c1 = cam_cfg.get("c1", (0.50, 0.50))
 
-    def _compute_camera_state(fi: int) -> tuple[float, float, float, float, float]:
-        t = fi / float(shot_cfg.fps)
+    def _compute_camera_state(fi: int) -> tuple[float, float, float, float, float, float, Any]:
+        t = fi / float(out_fps)
         p = t / max(0.01, shot_cfg.duration)
         e = ease_value(p, cam_ease_kind)
+        frame_lens = evaluate_lens_at(shot_cfg.lens, t)
 
         zoom = _eval_cam_param(cam_cfg, cam_tracks, "zoom", t, e, "z0", "z1", 1.02, 1.08)
         pan_x = cam_tracks["pan_x"].evaluate(t) if "pan_x" in cam_tracks else float(c0[0]) + (float(c1[0]) - float(c0[0])) * e
         pan_y = cam_tracks["pan_y"].evaluate(t) if "pan_y" in cam_tracks else float(c0[1]) + (float(c1[1]) - float(c0[1])) * e
         roll = _eval_cam_param(cam_cfg, cam_tracks, "roll_deg", t, e, "roll0", "roll1", 0.0, 0.0)
+        parallax = cam_tracks["parallax"].evaluate(t) if "parallax" in cam_tracks else base_parallax
 
-        # Lens handheld drift + focus breathing
         hx, hy, hroll = handheld_offset(
             t,
-            amp_px=shot_cfg.lens.handheld_amp_px,
-            freq_hz=shot_cfg.lens.handheld_freq_hz,
-            seed=shot_cfg.lens.handheld_seed,
+            amp_px=frame_lens.handheld_amp_px,
+            freq_hz=frame_lens.handheld_freq_hz,
+            seed=frame_lens.handheld_seed,
         )
-        pan_x += hx / max(1.0, float(shot_cfg.width))
-        pan_y += hy / max(1.0, float(shot_cfg.height))
+        pan_x += hx / max(1.0, float(out_w))
+        pan_y += hy / max(1.0, float(out_h))
         roll += hroll
-        zoom *= breathing_zoom(t, amp=shot_cfg.lens.breathing_amp)
-        return t, zoom, pan_x, pan_y, roll
+        zoom *= breathing_zoom(t, amp=frame_lens.breathing_amp)
+        return t, zoom, pan_x, pan_y, roll, parallax, frame_lens
 
-    def _build_fg_layers(fi: int, t: float) -> list[SceneLayer]:
+    def _build_fg_layers_and_anchors(fi: int, t: float) -> tuple[list[SceneLayer], dict[str, Any]]:
         fg: list[SceneLayer] = []
-        for rig, z_d, c_d, c_n in char_entries:
-            puppet = rig.render_frame(fi, duration=shot_cfg.duration)
-            fg.append(
-                SceneLayer(
-                    name=rig.spec.name,
-                    image=puppet,
-                    z_depth=z_d,
-                    depth_map=c_d,
-                    normal_map=c_n,
-                    opacity=1.0,
-                    casts_shadow=True,
-                )
-            )
-        for pspec, p_rgba, p_d, p_n in prop_entries:
-            pm = pspec.motion or {}
-            ox = pspec.offset[0] + float(pm.get("drift_x_px", 0.0)) * t
-            oy = pspec.offset[1] + float(pm.get("drift_y_px", 0.0)) * t
-            fg.append(
-                SceneLayer(
-                    name=pspec.name,
-                    image=p_rgba,
-                    z_depth=pspec.z_depth,
-                    depth_map=p_d,
-                    normal_map=p_n,
-                    opacity=pspec.opacity,
-                    offset_xy=(ox, oy),
-                    casts_shadow=False,
-                )
-            )
-        return fg
+        prop_anchors: dict[str, Any] = {}
+        dt = 1.0 / float(out_fps)
 
-    def _finish_frame(fi: int, t: float, fg_layers: list[SceneLayer], cam_state: tuple[float, float, float, float]) -> bytes:
-        zoom, pan_x, pan_y, roll = cam_state
+        for mode, ctrl, cspec, c_d, c_n in char_entries:
+            if mode == "pose_map":
+                puppet, d_map, n_map, gy, vel = ctrl.render_frame_layer(fi, t)
+                fg.append(
+                    SceneLayer(
+                        name=cspec.name,
+                        image=puppet,
+                        z_depth=cspec.z_depth,
+                        depth_map=d_map,
+                        normal_map=n_map,
+                        opacity=1.0,
+                        casts_shadow=cspec.casts_shadow,
+                        ground_y=gy,
+                        motion_blur_vel=vel,
+                        motion_blur_cfg=cspec.motion_blur,
+                    )
+                )
+            else:
+                puppet = ctrl.render_frame(fi, duration=shot_cfg.duration)
+                assert c_d is not None and c_n is not None
+                fg.append(
+                    SceneLayer(
+                        name=cspec.name,
+                        image=puppet,
+                        z_depth=cspec.z_depth,
+                        depth_map=c_d,
+                        normal_map=c_n,
+                        opacity=1.0,
+                        casts_shadow=cspec.casts_shadow,
+                        ground_y=cspec.ground_y,
+                        motion_blur_cfg=cspec.motion_blur,
+                    )
+                )
+
+        for pspec, p_rgba, p_d, p_n, p_tracks, hinged_obj in prop_entries:
+            pm = pspec.motion or {}
+            ox = p_tracks["x"].evaluate(t) if "x" in p_tracks else (pspec.offset[0] + float(pm.get("drift_x_px", 0.0)) * t)
+            oy = p_tracks["y"].evaluate(t) if "y" in p_tracks else (pspec.offset[1] + float(pm.get("drift_y_px", 0.0)) * t)
+            opacity = float(np.clip(p_tracks["opacity"].evaluate(t), 0.0, 1.0)) if "opacity" in p_tracks else pspec.opacity
+            scale = p_tracks["scale"].evaluate(t) if "scale" in p_tracks else pspec.scale
+            rot = p_tracks["rotation_deg"].evaluate(t) if "rotation_deg" in p_tracks else pspec.rotation_deg
+            z_d = p_tracks["z_depth"].evaluate(t) if "z_depth" in p_tracks else pspec.z_depth
+
+            if hinged_obj is not None:
+                h_state = hinged_obj.render_at(t, fps=out_fps)
+                prop_anchors[f"{pspec.name}.far_edge"] = h_state.far_edge
+                fg.append(
+                    SceneLayer(
+                        name=pspec.name,
+                        image=h_state.rgba,
+                        z_depth=z_d,
+                        depth_map=h_state.depth_map,
+                        normal_map=h_state.normal_map,
+                        opacity=opacity,
+                        offset_xy=(ox, oy),
+                        scale=scale,
+                        rotation_deg=rot,
+                        pivot_xy=pspec.pivot,
+                        casts_shadow=pspec.casts_shadow,
+                        ground_y=pspec.ground_y,
+                        motion_blur_vel=h_state.far_edge_vel_px_per_frame,
+                        motion_blur_cfg=pspec.motion_blur,
+                    )
+                )
+            else:
+                vx = p_tracks["x"].velocity(t, dt) * dt if "x" in p_tracks else float(pm.get("drift_x_px", 0.0)) * dt
+                vy = p_tracks["y"].velocity(t, dt) * dt if "y" in p_tracks else float(pm.get("drift_y_px", 0.0)) * dt
+                fg.append(
+                    SceneLayer(
+                        name=pspec.name,
+                        image=p_rgba,
+                        z_depth=z_d,
+                        depth_map=p_d,
+                        normal_map=p_n,
+                        opacity=opacity,
+                        offset_xy=(ox, oy),
+                        scale=scale,
+                        rotation_deg=rot,
+                        pivot_xy=pspec.pivot,
+                        casts_shadow=pspec.casts_shadow,
+                        ground_y=pspec.ground_y,
+                        motion_blur_vel=(vx, vy),
+                        motion_blur_cfg=pspec.motion_blur,
+                    )
+                )
+
+        return fg, prop_anchors
+
+    def _finish_frame(
+        fi: int,
+        t: float,
+        fg_layers: list[SceneLayer],
+        prop_anchors: dict[str, Any],
+        cam_state: tuple[float, float, float, float, float],
+        frame_lens: Any,
+        frame_lights: list[LightSpec] | None,
+    ) -> bytes:
+        zoom, pan_x, pan_y, roll, parallax = cam_state
         frame, comp_depth = compositor.compose_frame(
             bg_layer=bg_layer,
             fg_layers=fg_layers,
@@ -248,12 +536,16 @@ def render_shot(
             pan_x=pan_x,
             pan_y=pan_y,
             roll_deg=roll,
-            parallax_strength=parallax_strength,
+            parallax_strength=parallax,
+            frame_lights=frame_lights,
+            prop_anchors=prop_anchors or None,
+            depth_composite=shot_cfg.depth_composite,
         )
-        frame = color_pipe.process(frame, frame_index=fi)
-        frame = apply_lens_effects(frame, shot_cfg.lens, depth_map=comp_depth)
+        frame = color_pipe.process(frame, frame_index=fi, t=t)
+        frame = apply_lens_effects(frame, frame_lens, depth_map=comp_depth)
         return frame.tobytes()
 
+    audio_diags: list[AudioDiagnostics] = []
     with tempfile.TemporaryDirectory(prefix="cineforge_shot_") as tmpdir:
         tmp = Path(tmpdir)
         raw_mp4 = tmp / "video_only.mp4"
@@ -262,12 +554,12 @@ def render_shot(
             "ffmpeg", "-y", "-loglevel", "error",
             "-f", "rawvideo", "-vcodec", "rawvideo",
             "-pix_fmt", "bgr24",
-            "-s", f"{shot_cfg.width}x{shot_cfg.height}",
-            "-r", str(shot_cfg.fps),
+            "-s", f"{out_w}x{out_h}",
+            "-r", str(out_fps),
             "-i", "-",
             "-c:v", "libx264",
-            "-preset", shot_cfg.preset,
-            "-crf", str(shot_cfg.crf),
+            "-preset", out_preset,
+            "-crf", str(out_crf),
             "-pix_fmt", "yuv420p",
             "-movflags", "+faststart",
             str(raw_mp4),
@@ -279,20 +571,35 @@ def render_shot(
             workers = max(1, int(shot_cfg.workers))
             if workers == 1 or compositor.gpu.active:
                 for fi in range(total_frames):
-                    t, zoom, pan_x, pan_y, roll = _compute_camera_state(fi)
-                    fg_layers = _build_fg_layers(fi, t)
-                    proc.stdin.write(_finish_frame(fi, t, fg_layers, (zoom, pan_x, pan_y, roll)))
+                    t, zoom, pan_x, pan_y, roll, parallax, flens = _compute_camera_state(fi)
+                    fg_layers, prop_anchors = _build_fg_layers_and_anchors(fi, t)
+                    flts = evaluate_lights_at(base_lights, t) if has_dynamic_lights else None
+                    proc.stdin.write(
+                        _finish_frame(fi, t, fg_layers, prop_anchors, (zoom, pan_x, pan_y, roll, parallax), flens, flts)
+                    )
             else:
-                # Step rigs sequentially (preserves spring physics determinism), parallelize compositing + grading
+                # Step rigs/springs sequentially, parallelize compositing + grading safely with immutable per-frame lights!
                 batch_size = workers * 2
                 with ThreadPoolExecutor(max_workers=workers) as pool:
                     for b0 in range(0, total_frames, batch_size):
                         b1 = min(total_frames, b0 + batch_size)
                         futures = []
                         for fi in range(b0, b1):
-                            t, zoom, pan_x, pan_y, roll = _compute_camera_state(fi)
-                            fg_layers = _build_fg_layers(fi, t)
-                            futures.append(pool.submit(_finish_frame, fi, t, fg_layers, (zoom, pan_x, pan_y, roll)))
+                            t, zoom, pan_x, pan_y, roll, parallax, flens = _compute_camera_state(fi)
+                            fg_layers, prop_anchors = _build_fg_layers_and_anchors(fi, t)
+                            flts = evaluate_lights_at(base_lights, t) if has_dynamic_lights else None
+                            futures.append(
+                                pool.submit(
+                                    _finish_frame,
+                                    fi,
+                                    t,
+                                    fg_layers,
+                                    prop_anchors,
+                                    (zoom, pan_x, pan_y, roll, parallax),
+                                    flens,
+                                    flts,
+                                )
+                            )
                         for fut in futures:
                             proc.stdin.write(fut.result())
         finally:
@@ -305,13 +612,14 @@ def render_shot(
             err_text = stderr_bytes.decode("utf-8", errors="replace").strip()
             raise RenderError(f"FFmpeg video encode failed ({proc.returncode}): {err_text}")
 
-        # Audio mixing + automatic -16 LUFS muxing
+        # Audio mixing + Foley + NaN guard + automatic 2-pass linear -16 LUFS muxing
         audio_wav_path: Path | None = None
         mix = mix_audio_tracks(
             duration=shot_cfg.duration,
             audio_cfg=shot_cfg.audio,
             character_dialogues=char_dialogues,
             out_wav=tmp / "mix.wav",
+            diagnostics_out=audio_diags,
         )
         if mix is not None:
             audio_wav_path = tmp / "mix.wav"
@@ -322,24 +630,31 @@ def render_shot(
             out_mp4=out_path,
             target_lufs=shot_cfg.audio.target_lufs,
             aac_bitrate=shot_cfg.audio.aac_bitrate,
+            loudnorm_mode=shot_cfg.audio.loudnorm_mode,
+            skip_loudnorm=shot_cfg.audio.skip_loudnorm,
         )
 
     qa_report: QAReport | None = None
+    audio_diag = audio_diags[0] if audio_diags else None
     if qa_dir is not None:
         qa_report = inspect_video(
             out_path,
             out_dir=qa_dir,
             num_frames=qa_frames,
             alignment_metrics=alignment_metrics,
+            audio_diagnostics=audio_diag,
+            expected_light_dir=expected_light_dir,
+            dynamic_jump_warn_db=shot_cfg.audio.dynamic_jump_warn_db,
         )
 
     return RenderShotResult(
         output_mp4=str(out_path),
         total_frames=total_frames,
-        width=shot_cfg.width,
-        height=shot_cfg.height,
-        fps=shot_cfg.fps,
+        width=out_w,
+        height=out_h,
+        fps=out_fps,
         has_audio=audio_wav_path is not None,
         alignment_metrics=alignment_metrics,
+        audio_diagnostics=audio_diag,
         qa_report=qa_report,
     )

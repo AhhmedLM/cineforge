@@ -1,4 +1,4 @@
-"""Visual QA inspector generating 4/12-frame contact sheets and machine-readable JSON reports for AI agents."""
+"""Visual & Audio QA inspector: contact sheets, audio dynamics/NaN guard, light-direction & cut-color continuity."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from typing import Any
 import cv2
 import numpy as np
 
+from ..audio.mixer import AudioDiagnostics, analyze_audio_dynamics
 from ..core.config import dump_manifest
 from ..core.image_io import AlignmentResult, save_image
 from ..core.types import RenderError
@@ -37,6 +38,9 @@ class QAReport:
     frozen_transitions: int
     clipped_highlight_pct: float
     alignment_drift: dict[str, dict[str, Any]] = field(default_factory=dict)
+    audio_metrics: dict[str, Any] = field(default_factory=dict)
+    light_direction_check: dict[str, Any] = field(default_factory=dict)
+    cut_continuity: list[dict[str, Any]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
 
@@ -60,17 +64,106 @@ def _parse_fps(rate_str: str) -> float:
     return float(rate_str)
 
 
+def _decode_video_audio_f32(video_path: Path, sr: int = 44100) -> np.ndarray | None:
+    """Extract mono float32 audio stream from an MP4 via FFmpeg pipe for waveform QA."""
+    cmd = [
+        "ffmpeg", "-v", "error",
+        "-i", str(video_path),
+        "-vn", "-ac", "1", "-ar", str(sr),
+        "-f", "f32le", "pipe:1",
+    ]
+    res = subprocess.run(cmd, capture_output=True)
+    if res.returncode != 0 or not res.stdout:
+        return None
+    n_bytes = len(res.stdout) - (len(res.stdout) % 4)
+    if n_bytes == 0:
+        return None
+    return np.frombuffer(res.stdout[:n_bytes], dtype=np.float32).copy()
+
+
+def _estimate_light_bias_x(frames_bgr: list[np.ndarray]) -> float:
+    """
+    Estimate dominant horizontal lighting side from frame luminance balance & rim gradients.
+    Returns value in [-1, 1] where +1 = brighter on right (+X), -1 = brighter on left (-X).
+    """
+    if not frames_bgr:
+        return 0.0
+    scores: list[float] = []
+    for fr in frames_bgr:
+        small = cv2.resize(fr, (160, 90), interpolation=cv2.INTER_AREA)
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+        # Measure horizontal gradient weighted by bright highlights (captures directional key & rim)
+        gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+        bright_mask = gray > np.percentile(gray, 65)
+        left_mean = float(np.mean(gray[:, :80]))
+        right_mean = float(np.mean(gray[:, 80:]))
+        side_bal = (right_mean - left_mean) / max(0.05, right_mean + left_mean)
+        grad_bal = float(np.mean(gx[bright_mask])) * 2.5 if np.any(bright_mask) else 0.0
+        scores.append(float(np.clip(side_bal * 1.8 + grad_bal, -1.0, 1.0)))
+    return float(np.mean(scores))
+
+
+def _check_cut_continuity(
+    cap: cv2.VideoCapture,
+    fps: float,
+    total_frames: int,
+    cut_timestamps: list[float],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Measure CIE-Lab color/exposure delta across shot cuts to catch cross-angle grade mismatches."""
+    results: list[dict[str, Any]] = []
+    warns: list[str] = []
+    for ct in cut_timestamps:
+        fi = int(round(ct * fps))
+        f_before = max(0, min(total_frames - 1, fi - 2))
+        f_after = max(0, min(total_frames - 1, fi + 2))
+        if f_before == f_after:
+            continue
+        cap.set(cv2.CAP_PROP_POS_FRAMES, f_before)
+        ok1, img1 = cap.read()
+        cap.set(cv2.CAP_PROP_POS_FRAMES, f_after)
+        ok2, img2 = cap.read()
+        if not (ok1 and ok2 and img1 is not None and img2 is not None):
+            continue
+        lab1 = cv2.cvtColor(cv2.resize(img1, (160, 90)), cv2.COLOR_BGR2LAB).astype(np.float32)
+        lab2 = cv2.cvtColor(cv2.resize(img2, (160, 90)), cv2.COLOR_BGR2LAB).astype(np.float32)
+        m1 = lab1.mean(axis=(0, 1))
+        m2 = lab2.mean(axis=(0, 1))
+        delta_e = float(np.linalg.norm(m2 - m1))
+        luma_delta = float(abs(m2[0] - m1[0]))
+        chroma_delta = float(math.hypot(m2[1] - m1[1], m2[2] - m1[2]))
+        entry = {
+            "cut_time_s": round(ct, 3),
+            "frame_before": f_before,
+            "frame_after": f_after,
+            "delta_lab": round(delta_e, 2),
+            "luma_delta": round(luma_delta, 2),
+            "chroma_delta": round(chroma_delta, 2),
+        }
+        results.append(entry)
+        if chroma_delta > 16.0 or luma_delta > 32.0:
+            warns.append(
+                f"Cut at {ct:.2f}s has noticeable color/exposure jump "
+                f"(luma_delta={luma_delta:.1f}, chroma_delta={chroma_delta:.1f}); consider enabling color_lock + color_match_ref"
+            )
+    return results, warns
+
+
 def inspect_video(
     video_path: str | Path,
     out_dir: str | Path,
     num_frames: int = 12,
     alignment_metrics: dict[str, dict[str, AlignmentResult]] | None = None,
+    audio_diagnostics: AudioDiagnostics | None = None,
+    expected_light_dir: tuple[float, float, float] | None = None,
+    cut_timestamps: list[float] | None = None,
+    dynamic_jump_warn_db: float = 20.0,
 ) -> QAReport:
     """
     Inspect a rendered MP4 video:
       1. Probes codec, resolution, fps, pixel format, and audio stream.
-      2. Extracts `num_frames` (4 or 12) evenly distributed frames into a labeled contact_sheet.png.
-      3. Runs automated diagnostics (black frames, frozen frames, highlight clipping, ECC drift).
+      2. Extracts `num_frames` evenly distributed frames into a labeled contact_sheet.png.
+      3. Runs automated video & audio diagnostics (black/frozen frames, clipping, ECC drift,
+         NaN/Inf & >20dB dynamic jumps, light-direction alignment, and cut color continuity).
       4. Saves qa_report.json and returns QAReport.
     """
     vpath = Path(video_path)
@@ -100,6 +193,7 @@ def inspect_video(
     indices = np.linspace(0, total_frames - 1, n_pick).round().astype(int).tolist()
 
     thumbs: list[np.ndarray] = []
+    sampled_bgrs: list[np.ndarray] = []
     black_frames = 0
     frozen_transitions = 0
     clip_pcts: list[float] = []
@@ -111,6 +205,7 @@ def inspect_video(
         ok, frame = cap.read()
         if not ok or frame is None:
             continue
+        sampled_bgrs.append(frame)
         mean_luma = float(np.mean(frame))
         if mean_luma < 3.0:
             black_frames += 1
@@ -129,6 +224,12 @@ def inspect_video(
         cv2.rectangle(th, (6, 6), (176, 30), (16, 18, 22), -1)
         cv2.putText(th, label, (12, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (235, 240, 245), 1, cv2.LINE_AA)
         thumbs.append(th)
+
+    cut_continuity: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    if cut_timestamps:
+        cut_continuity, cut_warns = _check_cut_continuity(cap, fps, total_frames, cut_timestamps)
+        warnings.extend(cut_warns)
     cap.release()
 
     cols = 2 if n_pick <= 4 else 4
@@ -139,13 +240,49 @@ def inspect_video(
         sheet[r * thumb_h : (r + 1) * thumb_h, c * thumb_w : (c + 1) * thumb_w] = th
     sheet_path = save_image(out / "contact_sheet.png", sheet)
 
-    warnings: list[str] = []
     if black_frames > 0:
         warnings.append(f"Detected {black_frames} near-black sampled frame(s)")
     if n_pick >= 4 and frozen_transitions == len(thumbs) - 1:
         warnings.append("All sampled frames appear static (zero inter-frame motion detected)")
     if pix_fmt != "yuv420p":
         warnings.append(f"Non-standard pixel format '{pix_fmt}' (recommended: yuv420p)")
+
+    # Audio QA diagnostics (waveform analysis + NaN/Inf + >20 dB dynamic jump warning)
+    audio_metrics_dict: dict[str, Any] = {}
+    audio_fail = False
+    if audio_diagnostics is not None:
+        audio_metrics_dict = asdict(audio_diagnostics)
+        warnings.extend(audio_diagnostics.warnings)
+        if audio_diagnostics.has_nan_or_inf:
+            audio_fail = True
+    elif a_stream is not None:
+        samples = _decode_video_audio_f32(vpath, sr=44100)
+        if samples is not None:
+            diag = analyze_audio_dynamics(samples, sr=44100, jump_warn_db=dynamic_jump_warn_db)
+            audio_metrics_dict = asdict(diag)
+            warnings.extend(diag.warnings)
+            if diag.has_nan_or_inf:
+                audio_fail = True
+
+    # Light direction consistency check against Light Blockout expected direction
+    light_check: dict[str, Any] = {}
+    if expected_light_dir is not None and sampled_bgrs:
+        exp_x = float(expected_light_dir[0])
+        meas_x = _estimate_light_bias_x(sampled_bgrs)
+        consistent = True
+        if abs(exp_x) > 0.25 and abs(meas_x) > 0.14 and (exp_x * meas_x < 0.0):
+            consistent = False
+            exp_side = "right (+X)" if exp_x > 0 else "left (-X)"
+            meas_side = "right (+X)" if meas_x > 0 else "left (-X)"
+            warnings.append(
+                f"Light direction mismatch: expected key light from {exp_side} "
+                f"(dir_x={exp_x:.2f}), but frame luminance/rim favors {meas_side} (bias={meas_x:.2f})"
+            )
+        light_check = {
+            "expected_dir": [round(float(v), 3) for v in expected_light_dir],
+            "measured_x_bias": round(meas_x, 3),
+            "consistent": consistent,
+        }
 
     drift_summary: dict[str, dict[str, Any]] = {}
     if alignment_metrics:
@@ -167,7 +304,13 @@ def inspect_video(
                         f"Low ECC correlation ({res.correlation:.2f}) for {cname}.{state_name}"
                     )
 
-    status = "fail" if black_frames == len(thumbs) else ("warn" if warnings else "pass")
+    if black_frames == len(thumbs) or audio_fail:
+        status = "fail"
+    elif warnings:
+        status = "warn"
+    else:
+        status = "pass"
+
     report = QAReport(
         video_path=str(vpath),
         contact_sheet_path=str(sheet_path),
@@ -185,6 +328,9 @@ def inspect_video(
         frozen_transitions=frozen_transitions,
         clipped_highlight_pct=round(float(np.mean(clip_pcts)) if clip_pcts else 0.0, 2),
         alignment_drift=drift_summary,
+        audio_metrics=audio_metrics_dict,
+        light_direction_check=light_check,
+        cut_continuity=cut_continuity,
         warnings=warnings,
     )
     dump_manifest(out / "qa_report.json", asdict(report))

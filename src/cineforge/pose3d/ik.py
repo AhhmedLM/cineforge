@@ -115,13 +115,27 @@ def lock_feet_to_ground(
     joints_world: dict[str, np.ndarray],
     sole_thickness: float = 0.045,
     ground_y: float = 0.0,
+    mode: bool | str = "pin",
 ) -> dict[str, np.ndarray]:
-    """Translate the entire skeleton vertically so the lowest foot/ankle contacts ground_y."""
+    """
+    Ground-lock a 3D skeleton vertically relative to ground_y:
+      - mode='pin' (or True): always shift so lowest foot/ankle contacts ground_y.
+      - mode='clamp': only shift upward when lowest foot penetrates below ground_y (preserves jumps/airborne poses).
+      - mode='off' (or False): return unmodified.
+    """
+    if mode is False:
+        return joints_world
+    m = "pin" if mode is True else str(mode).strip().lower()
+    if m in {"off", "none", "false"}:
+        return joints_world
+
     foot_keys = [k for k in ("l_foot", "r_foot", "l_ankle", "r_ankle") if k in joints_world]
     if not foot_keys:
         return joints_world
     min_y = min(float(joints_world[k][1]) for k in foot_keys) - sole_thickness
     dy = ground_y - min_y
+    if m == "clamp" and dy <= 0.0:
+        return joints_world
     if abs(dy) < 1e-6:
         return joints_world
     shift = np.array([0.0, dy, 0.0], dtype=np.float64)

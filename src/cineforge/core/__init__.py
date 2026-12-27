@@ -23,6 +23,7 @@ from .types import (
     CineForgeError,
     ColorGradeConfig,
     LensConfig,
+    LightBlockoutConfig,
     LightSpec,
     PoseCharacterSpec,
     PoseSceneConfig,
@@ -32,6 +33,7 @@ from .types import (
     ShotConfig,
     ValidationError,
 )
+from .validator import ValidationReport, export_json_schema, validate_manifest
 
 __all__ = [
     "AlignmentResult",
@@ -42,6 +44,7 @@ __all__ = [
     "CineForgeError",
     "ColorGradeConfig",
     "LensConfig",
+    "LightBlockoutConfig",
     "LightSpec",
     "PoseCharacterSpec",
     "PoseSceneConfig",
@@ -50,9 +53,11 @@ __all__ = [
     "SequenceConfig",
     "ShotConfig",
     "ValidationError",
+    "ValidationReport",
     "composite_over_bgr",
     "dump_manifest",
     "ecc_align",
+    "export_json_schema",
     "load_bgr",
     "load_grayscale",
     "load_manifest",
@@ -64,4 +69,5 @@ __all__ = [
     "resolve_path",
     "save_image",
     "transform_rgba",
+    "validate_manifest",
 ]

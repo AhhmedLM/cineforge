@@ -1,10 +1,11 @@
-"""Headless AI-native CLI for CineForge v7.0."""
+"""Headless AI-native CLI for CineForge v8.0."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import sys
+from dataclasses import asdict
 from pathlib import Path
 
 from . import __version__
@@ -17,10 +18,14 @@ from .core.config import (
     parse_shot_config,
 )
 from .core.types import CineForgeError
+from .core.validator import export_json_schema, validate_manifest
 from .pipeline import render_shot
+from .pose3d.dedup import run_pose_dedup
 from .pose3d.presets import POSE_PRESETS
 from .pose3d.renderer import render_pose_scene
+from .pose3d.timeline import render_animatic
 from .qa.inspector import inspect_video
+from .rig2d.sprite_align import align_sprites_to_pose_map
 
 
 def _cmd_pose(args: argparse.Namespace) -> int:
@@ -33,6 +38,72 @@ def _cmd_pose(args: argparse.Namespace) -> int:
         "characters": [c.name for c in outputs.posed_characters],
         "resolution": [outputs.camera.width, outputs.camera.height],
         "saved_paths": outputs.saved_paths,
+        "light_blockout": outputs.light_blockout_info,
+    }
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_pose_dedup(args: argparse.Namespace) -> int:
+    mpath = Path(args.manifest)
+    data = load_manifest(mpath)
+    cfg = parse_pose_scene(data)
+    res = run_pose_dedup(
+        cfg,
+        out_dir=args.out_dir,
+        threshold=args.threshold,
+        fps_sample=args.fps_sample,
+    )
+    payload = {
+        "status": "ok",
+        "out_dir": res.out_dir,
+        "pose_map": res.pose_map_path,
+        "prompts": res.prompts_path,
+        "unique_pose_counts": res.unique_pose_counts,
+        "sampled_frames": res.sampled_frames,
+        "total_video_frames": res.total_video_frames,
+    }
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_animatic(args: argparse.Namespace) -> int:
+    mpath = Path(args.manifest)
+    data = load_manifest(mpath)
+    cfg = parse_pose_scene(data)
+    audio_cfg = None
+    if args.audio_manifest:
+        am_path = Path(args.audio_manifest)
+        shot_cfg = parse_shot_config(load_manifest(am_path), base_dir=am_path.parent)
+        audio_cfg = shot_cfg.audio
+    info = render_animatic(
+        cfg,
+        out_mp4=args.out,
+        audio_cfg=audio_cfg,
+        scale=args.scale,
+        fps=args.fps,
+    )
+    print(json.dumps({"status": "ok", **info}, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_sprite_align(args: argparse.Namespace) -> int:
+    res = align_sprites_to_pose_map(
+        pose_map_path=args.pose_map,
+        generated_dir=args.generated_dir,
+        out_dir=args.out_dir,
+        uniform_scale=not args.pose_matched_scale,
+        ref_height_px=args.ref_height,
+        clean_alpha=not args.no_clean_alpha,
+    )
+    payload = {
+        "status": "ok",
+        "out_dir": res.out_dir,
+        "aligned_pose_map": res.aligned_pose_map_path,
+        "pose_strip_qa": res.pose_strip_qa_path,
+        "aligned_count": res.aligned_count,
+        "uniform_scales": res.uniform_scales,
+        "warnings": res.warnings,
     }
     print(json.dumps(payload, indent=2, ensure_ascii=False))
     return 0
@@ -41,6 +112,12 @@ def _cmd_pose(args: argparse.Namespace) -> int:
 def _cmd_render(args: argparse.Namespace) -> int:
     mpath = Path(args.manifest)
     data = load_manifest(mpath)
+    if args.validate:
+        vrep = validate_manifest(data, kind="shot", base_dir=mpath.parent)
+        if vrep.status == "fail":
+            print(json.dumps(asdict(vrep), indent=2, ensure_ascii=False), file=sys.stderr)
+            return 2
+
     cfg = parse_shot_config(data, base_dir=mpath.parent)
     if args.workers is not None:
         cfg.workers = args.workers
@@ -50,7 +127,13 @@ def _cmd_render(args: argparse.Namespace) -> int:
     if args.qa and not qa_dir:
         qa_dir = str(Path(args.out).with_suffix("")) + "_qa"
 
-    res = render_shot(cfg, out_mp4=args.out, qa_dir=qa_dir, qa_frames=args.qa_frames)
+    res = render_shot(
+        cfg,
+        out_mp4=args.out,
+        qa_dir=qa_dir,
+        qa_frames=args.qa_frames,
+        preview=bool(args.preview),
+    )
     payload = {
         "status": "ok",
         "output_mp4": res.output_mp4,
@@ -58,6 +141,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
         "resolution": [res.width, res.height],
         "fps": res.fps,
         "has_audio": res.has_audio,
+        "audio_diagnostics": asdict(res.audio_diagnostics) if res.audio_diagnostics else None,
         "qa_status": res.qa_report.status if res.qa_report else None,
         "contact_sheet": res.qa_report.contact_sheet_path if res.qa_report else None,
     }
@@ -75,13 +159,23 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
         "output_mp4": res.output_mp4,
         "shot_count": res.shot_count,
         "total_duration_s": round(res.total_duration_s, 3),
+        "cut_timestamps_s": res.cut_timestamps_s,
+        "color_lock_applied": res.color_lock_applied,
     }
     print(json.dumps(payload, indent=2, ensure_ascii=False))
     return 0
 
 
 def _cmd_qa(args: argparse.Namespace) -> int:
-    report = inspect_video(args.video, out_dir=args.out_dir, num_frames=args.frames)
+    exp_ld = tuple(float(v) for v in args.expected_light_dir) if args.expected_light_dir else None
+    cuts = [float(v) for v in args.cuts] if args.cuts else None
+    report = inspect_video(
+        args.video,
+        out_dir=args.out_dir,
+        num_frames=args.frames,
+        expected_light_dir=exp_ld,  # type: ignore[arg-type]
+        cut_timestamps=cuts,
+    )
     payload = {
         "status": report.status,
         "contact_sheet": report.contact_sheet_path,
@@ -90,9 +184,24 @@ def _cmd_qa(args: argparse.Namespace) -> int:
         "duration_s": report.duration_s,
         "video_codec": report.video_codec,
         "has_audio": report.has_audio,
+        "audio_metrics": report.audio_metrics,
+        "light_direction_check": report.light_direction_check,
+        "cut_continuity": report.cut_continuity,
         "warnings": report.warnings,
     }
     print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_validate(args: argparse.Namespace) -> int:
+    rep = validate_manifest(args.manifest, kind=args.kind, check_assets=not args.no_assets)
+    print(json.dumps(asdict(rep), indent=2, ensure_ascii=False))
+    return 0 if rep.status != "fail" else 2
+
+
+def _cmd_schema(args: argparse.Namespace) -> int:
+    schema = export_json_schema(args.kind)
+    print(json.dumps(schema, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -101,6 +210,13 @@ def _cmd_init(args: argparse.Namespace) -> int:
     proj.mkdir(parents=True, exist_ok=True)
     pose_sample = {
         "camera": {"preset": "medium", "width": 1920, "height": 1080},
+        "light_blockout": {
+            "azimuth_deg": 42.0,
+            "elevation_deg": 38.0,
+            "color_kelvin": 3800,
+            "ambient_kelvin": 6200,
+            "show_arrow": True,
+        },
         "characters": [
             {
                 "name": "hero",
@@ -108,9 +224,10 @@ def _cmd_init(args: argparse.Namespace) -> int:
                 "proportions": "adult",
                 "position": [0.0, 0.0, 0.0],
                 "rotation_deg": [0.0, -8.0, 0.0],
+                "lock_feet_to_ground": "pin",
             }
         ],
-        "outputs": ["mannequin", "openpose", "depth", "normal", "silhouette", "rig_json"],
+        "outputs": ["mannequin", "openpose", "depth", "normal", "silhouette", "light_blockout", "rig_json"],
     }
     shot_sample = {
         "duration": 3.0,
@@ -131,7 +248,14 @@ def _cmd_init(args: argparse.Namespace) -> int:
                 "eyes_closed": "assets/eyes_closed.png",
             }
         ],
-        "camera_motion": {"z0": 1.02, "z1": 1.09, "c0": [0.50, 0.50], "c1": [0.51, 0.49], "parallax": 0.35},
+        "camera_motion": {
+            "z0": 1.02,
+            "z1": 1.09,
+            "c0": [0.50, 0.50],
+            "c1": [0.51, 0.49],
+            "ease": "cinematic_push",
+            "parallax": 0.35,
+        },
         "lights": [
             {"kind": "ambient", "color_kelvin": 6200, "intensity": 0.48},
             {"kind": "directional", "color_kelvin": 3800, "intensity": 0.85, "direction": [0.55, 0.65, 0.55], "cast_shadow": True},
@@ -139,7 +263,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         ],
         "color_grade": {"preset": "desert_warm"},
         "lens": {"vignette_strength": 0.14, "handheld_amp_px": 2.0},
-        "audio": {"ambience_kind": "desert_wind"},
+        "audio": {"ambience_kind": "desert_wind", "loudnorm_mode": "two_pass"},
     }
     p1 = dump_manifest(proj / "pose.yaml", pose_sample)
     p2 = dump_manifest(proj / "shot.yaml", shot_sample)
@@ -150,6 +274,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
 def _cmd_presets(args: argparse.Namespace) -> int:
     from .audio.ambience import AMBIENCE_PRESETS
     from .cinema.color import COLOR_PRESETS
+    from .cinema.motion import EASING_PRESETS
     from .pose3d.camera3d import CAMERA_PRESETS
     from .pose3d.skeleton import PROPORTION_PRESETS
 
@@ -160,7 +285,12 @@ def _cmd_presets(args: argparse.Namespace) -> int:
                 "camera_presets": sorted(CAMERA_PRESETS),
                 "proportion_presets": sorted(PROPORTION_PRESETS),
                 "color_presets": sorted(COLOR_PRESETS),
+                "tone_mappers": ["aces", "agx", "reinhard", "none"],
+                "easing_presets": list(EASING_PRESETS),
                 "ambience_presets": sorted(AMBIENCE_PRESETS),
+                "contact_socket_modes": ["off", "x_only", "rigid_2d", "tps_micro_reach"],
+                "ground_lock_modes": ["pin", "clamp", "off"],
+                "loudnorm_modes": ["two_pass", "single_pass", "off"],
             },
             indent=2,
         )
@@ -171,42 +301,80 @@ def _cmd_presets(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="cineforge",
-        description="CineForge v7.0 — Headless AI-native 2D/2.5D/3D Cinema Engine",
+        description="CineForge v8.0 — Headless AI-native 2D/2.5D/3D Cinema Engine",
     )
     parser.add_argument("--version", action="version", version=f"cineforge {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_pose = sub.add_parser("pose", help="Render 3D skeleton poses (Mannequin/OpenPose/Depth/Normal/Silhouette + rig.json)")
+    p_pose = sub.add_parser("pose", help="Render 3D skeleton poses (Mannequin/OpenPose/Depth/Normal/Silhouette/LightBlockout + rig.json)")
     p_pose.add_argument("manifest", help="Path to pose YAML/JSON manifest")
     p_pose.add_argument("--out-dir", "-o", required=True, help="Output directory for pose references & rig.json")
     p_pose.set_defaults(func=_cmd_pose)
 
-    p_render = sub.add_parser("render", help="Render a full 2.5D/3D relit rigged cinematic shot to MP4")
+    p_dedup = sub.add_parser("pose-dedup", help="Sample 3D timeline (On Twos), deduplicate poses with Contact/Extremes Lock, export unique_poses/ & pose_map.json")
+    p_dedup.add_argument("manifest", help="Path to animated pose YAML/JSON manifest")
+    p_dedup.add_argument("--out-dir", "-o", required=True, help="Output directory for unique_poses/, prompts.json & pose_map.json")
+    p_dedup.add_argument("--threshold", type=float, default=0.14, help="Pose distance deduplication threshold (default: 0.14)")
+    p_dedup.add_argument("--fps-sample", type=int, default=None, help="Override sampling rate (default: manifest fps_sample=12)")
+    p_dedup.set_defaults(func=_cmd_pose_dedup)
+
+    p_anim = sub.add_parser("animatic", help="Render fast 3D blockout animatic MP4 from animated pose timeline before image generation")
+    p_anim.add_argument("manifest", help="Path to animated pose YAML/JSON manifest")
+    p_anim.add_argument("--out", "-o", required=True, help="Output animatic MP4 path")
+    p_anim.add_argument("--audio-manifest", default=None, help="Optional shot.yaml manifest to mix its audio/Foley into animatic")
+    p_anim.add_argument("--scale", type=float, default=0.5, help="Resolution scale factor (default: 0.5)")
+    p_anim.add_argument("--fps", type=int, default=12, help="Animatic frame rate (default: 12)")
+    p_anim.set_defaults(func=_cmd_animatic)
+
+    p_align = sub.add_parser("sprite-align", help="Clean Native RGBA generated poses, align to pose_map.json with uniform scale, and render pose_strip_qa.png")
+    p_align.add_argument("pose_map", help="Path to pose_map.json from cineforge pose-dedup")
+    p_align.add_argument("--generated-dir", "-g", required=True, help="Directory containing generated Native RGBA <pose_id>.png files")
+    p_align.add_argument("--out-dir", "-o", required=True, help="Output directory for aligned PNGs, pose_map_aligned.json & pose_strip_qa.png")
+    p_align.add_argument("--ref-height", type=float, default=None, help="Optional explicit target height in px for tallest pose")
+    p_align.add_argument("--pose-matched-scale", action="store_true", help="Scale each pose to its pose3d projected height instead of single uniform sheet scale")
+    p_align.add_argument("--no-clean-alpha", action="store_true", help="Skip connected-component alpha cleanup")
+    p_align.set_defaults(func=_cmd_sprite_align)
+
+    p_render = sub.add_parser("render", help="Render a full 2.5D/3D relit rigged or pose_map cinematic shot to MP4")
     p_render.add_argument("manifest", help="Path to shot YAML/JSON manifest")
     p_render.add_argument("--out", "-o", required=True, help="Output MP4 file path")
-    p_render.add_argument("--qa", action="store_true", help="Run automated Visual QA after rendering")
+    p_render.add_argument("--qa", action="store_true", help="Run automated Visual & Audio QA after rendering")
     p_render.add_argument("--qa-dir", default=None, help="Directory for QA contact sheet and qa_report.json")
     p_render.add_argument("--qa-frames", type=int, default=12, help="Number of frames in QA contact sheet (default: 12)")
     p_render.add_argument("--workers", type=int, default=None, help="Override worker threads for frame compositing")
     p_render.add_argument("--backend", choices=["cpu", "gpu", "auto"], default=None, help="Override lighting backend")
+    p_render.add_argument("--preview", action="store_true", help="Fast low-res draft render (<=960px, 12fps, ultrafast)")
+    p_render.add_argument("--validate", action="store_true", help="Run strict preflight manifest & asset validation before rendering")
     p_render.set_defaults(func=_cmd_render)
 
-    p_asm = sub.add_parser("assemble", help="Assemble multiple shots with cuts/crossfades and -16 LUFS mastering")
+    p_asm = sub.add_parser("assemble", help="Assemble multiple shots with color_lock, cuts/crossfades, and 2-pass -16 LUFS mastering")
     p_asm.add_argument("manifest", help="Path to sequence YAML/JSON manifest")
     p_asm.add_argument("--out", "-o", required=True, help="Output assembled MP4 path")
     p_asm.set_defaults(func=_cmd_assemble)
 
-    p_qa = sub.add_parser("qa", help="Generate Visual QA contact sheet & diagnostics JSON for any MP4")
+    p_qa = sub.add_parser("qa", help="Generate Visual & Audio QA contact sheet & diagnostics JSON for any MP4")
     p_qa.add_argument("video", help="Path to MP4 video")
     p_qa.add_argument("--out-dir", "-o", required=True, help="Output directory for contact_sheet.png & qa_report.json")
     p_qa.add_argument("--frames", type=int, default=12, help="Number of frames to sample (default: 12)")
+    p_qa.add_argument("--expected-light-dir", nargs=3, type=float, default=None, metavar=("LX", "LY", "LZ"), help="Expected camera-space light vector for lighting continuity QA")
+    p_qa.add_argument("--cuts", nargs="*", type=float, default=None, help="Cut timestamps (seconds) to check cross-cut CIE-Lab color continuity")
     p_qa.set_defaults(func=_cmd_qa)
 
-    p_init = sub.add_parser("init", help="Scaffold a starter CineForge project with sample manifests")
+    p_val = sub.add_parser("validate", help="Preflight validate a pose, shot, or sequence manifest (keys, curves, Native RGBA, paths)")
+    p_val.add_argument("manifest", help="Path to YAML/JSON manifest")
+    p_val.add_argument("--kind", choices=["auto", "pose", "shot", "sequence"], default="auto", help="Manifest kind (default: auto)")
+    p_val.add_argument("--no-assets", action="store_true", help="Skip checking asset files on disk")
+    p_val.set_defaults(func=_cmd_validate)
+
+    p_sch = sub.add_parser("schema", help="Export machine-readable JSON Schema for pose, shot, sequence, or pose_map manifests")
+    p_sch.add_argument("kind", choices=["pose", "shot", "sequence", "pose_map"], help="Manifest schema kind")
+    p_sch.set_defaults(func=_cmd_schema)
+
+    p_init = sub.add_parser("init", help="Scaffold a starter CineForge v8.0 project with sample manifests")
     p_init.add_argument("directory", help="Target directory to create")
     p_init.set_defaults(func=_cmd_init)
 
-    p_pre = sub.add_parser("presets", help="List all built-in pose, camera, proportion, color, and ambience presets")
+    p_pre = sub.add_parser("presets", help="List all built-in pose, camera, proportion, color, easing, and audio presets")
     p_pre.set_defaults(func=_cmd_presets)
 
     return parser

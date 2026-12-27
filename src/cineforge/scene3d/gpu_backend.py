@@ -128,15 +128,45 @@ class GPUContext:
         t: float = 0.0,
         alpha: np.ndarray | None = None,
         strength: float = 1.0,
+        prop_anchors: dict | None = None,
     ) -> np.ndarray:
         """Relight via ModernGL if active and compatible, otherwise execute vectorized CPU lighting."""
-        if not self.active or len(lights) > 8 or any(lt.kind.lower() == "spot" for lt in lights):
-            return relight_layer(bgr, normals, depth, lights, t=t, alpha=alpha, strength=strength)
+        needs_cpu = (
+            not self.active
+            or len(lights) > 8
+            or any(
+                lt.kind.lower() == "spot"
+                or lt.portal_quad is not None
+                or lt.sweep_anchor is not None
+                or (lt.kind.lower() == "rim" and lt.rim_preserve_lines)
+                for lt in lights
+            )
+        )
+        if needs_cpu:
+            return relight_layer(
+                bgr,
+                normals,
+                depth,
+                lights,
+                t=t,
+                alpha=alpha,
+                strength=strength,
+                prop_anchors=prop_anchors,
+            )
 
         assert self._ctx is not None and self._prog is not None and self._vao is not None and self._fbo is not None
         h, w = bgr.shape[:2]
         if w != self.width or h != self.height:
-            return relight_layer(bgr, normals, depth, lights, t=t, alpha=alpha, strength=strength)
+            return relight_layer(
+                bgr,
+                normals,
+                depth,
+                lights,
+                t=t,
+                alpha=alpha,
+                strength=strength,
+                prop_anchors=prop_anchors,
+            )
 
         rgb = bgr[:, :, ::-1].copy()
         n_u8 = np.clip((normals * 0.5 + 0.5) * 255.0, 0, 255).astype(np.uint8)

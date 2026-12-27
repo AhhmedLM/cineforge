@@ -105,6 +105,20 @@ JOINT_PARENTS: dict[str, str | None] = {
 
 JOINT_ORDER: list[str] = list(JOINT_PARENTS.keys())
 
+JOINT_ALIASES: dict[str, str] = {
+    "root": "pelvis",
+    "hips": "pelvis",
+    "spine": "spine_upper",
+    "torso": "spine_upper",
+    "l_foot_tip": "l_foot",
+    "r_foot_tip": "r_foot",
+}
+
+
+def resolve_joint_name(name: str) -> str:
+    """Resolve friendly joint aliases (e.g. 'root' -> 'pelvis', 'spine' -> 'spine_upper')."""
+    return JOINT_ALIASES.get(name, name)
+
 
 def euler_deg_to_matrix(rx: float, ry: float, rz: float) -> np.ndarray:
     """Convert Euler XYZ rotation angles in degrees to a 3x3 rotation matrix (Rz @ Ry @ Rx)."""
@@ -117,6 +131,87 @@ def euler_deg_to_matrix(rx: float, ry: float, rz: float) -> np.ndarray:
     ry_m = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], dtype=np.float64)
     rz_m = np.array([[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
     return rz_m @ ry_m @ rx_m
+
+
+def _matrix_to_quat(m: np.ndarray) -> np.ndarray:
+    tr = float(m[0, 0] + m[1, 1] + m[2, 2])
+    if tr > 0.0:
+        s = math.sqrt(tr + 1.0) * 2.0
+        w = 0.25 * s
+        x = (m[2, 1] - m[1, 2]) / s
+        y = (m[0, 2] - m[2, 0]) / s
+        z = (m[1, 0] - m[0, 1]) / s
+    elif m[0, 0] > m[1, 1] and m[0, 0] > m[2, 2]:
+        s = math.sqrt(max(1e-12, 1.0 + m[0, 0] - m[1, 1] - m[2, 2])) * 2.0
+        w = (m[2, 1] - m[1, 2]) / s
+        x = 0.25 * s
+        y = (m[0, 1] + m[1, 0]) / s
+        z = (m[0, 2] + m[2, 0]) / s
+    elif m[1, 1] > m[2, 2]:
+        s = math.sqrt(max(1e-12, 1.0 + m[1, 1] - m[0, 0] - m[2, 2])) * 2.0
+        w = (m[0, 2] - m[2, 0]) / s
+        x = (m[0, 1] + m[1, 0]) / s
+        y = 0.25 * s
+        z = (m[1, 2] + m[2, 1]) / s
+    else:
+        s = math.sqrt(max(1e-12, 1.0 + m[2, 2] - m[0, 0] - m[1, 1])) * 2.0
+        w = (m[1, 0] - m[0, 1]) / s
+        x = (m[0, 2] + m[2, 0]) / s
+        y = (m[1, 2] + m[2, 1]) / s
+        z = 0.25 * s
+    q = np.array([w, x, y, z], dtype=np.float64)
+    n = float(np.linalg.norm(q))
+    return q / n if n > 1e-12 else np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+
+
+def _quat_to_matrix(q: np.ndarray) -> np.ndarray:
+    w, x, y, z = float(q[0]), float(q[1]), float(q[2]), float(q[3])
+    return np.array(
+        [
+            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+            [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+            [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+        ],
+        dtype=np.float64,
+    )
+
+
+def _matrix_to_euler_deg(m: np.ndarray) -> list[float]:
+    """Decompose Rz @ Ry @ Rx rotation matrix back to [rx, ry, rz] degrees."""
+    sy = -float(np.clip(m[2, 0], -1.0, 1.0))
+    cy = math.sqrt(max(0.0, 1.0 - sy * sy))
+    if cy > 1e-6:
+        rx = math.atan2(float(m[2, 1]), float(m[2, 2]))
+        ry = math.asin(sy)
+        rz = math.atan2(float(m[1, 0]), float(m[0, 0]))
+    else:
+        rx = math.atan2(-float(m[1, 2]), float(m[1, 1]))
+        ry = math.asin(sy)
+        rz = 0.0
+    return [math.degrees(rx), math.degrees(ry), math.degrees(rz)]
+
+
+def slerp_euler_deg(e0: list[float] | tuple[float, ...], e1: list[float] | tuple[float, ...], u: float) -> list[float]:
+    """Gimbal-safe spherical linear interpolation between two Euler [rx, ry, rz] orientations in degrees."""
+    u = float(np.clip(u, 0.0, 1.0))
+    if u <= 1e-6:
+        return [float(e0[0]), float(e0[1]), float(e0[2])]
+    if u >= 1.0 - 1e-6:
+        return [float(e1[0]), float(e1[1]), float(e1[2])]
+    q0 = _matrix_to_quat(euler_deg_to_matrix(float(e0[0]), float(e0[1]), float(e0[2])))
+    q1 = _matrix_to_quat(euler_deg_to_matrix(float(e1[0]), float(e1[1]), float(e1[2])))
+    dot = float(np.dot(q0, q1))
+    if dot < 0.0:
+        q1 = -q1
+        dot = -dot
+    if dot > 0.9995:
+        q = q0 * (1.0 - u) + q1 * u
+        q /= max(1e-12, float(np.linalg.norm(q)))
+    else:
+        theta = math.acos(float(np.clip(dot, -1.0, 1.0)))
+        sin_t = math.sin(theta)
+        q = (math.sin((1.0 - u) * theta) / sin_t) * q0 + (math.sin(u * theta) / sin_t) * q1
+    return _matrix_to_euler_deg(_quat_to_matrix(q))
 
 
 @dataclass
@@ -205,14 +300,15 @@ class HumanoidSkeleton:
     def pose(self, spec: PoseCharacterSpec) -> PosedCharacter:
         """Evaluate full FK + IK + ground lock for a PoseCharacterSpec."""
         rot_dict = get_pose_preset(spec.preset) if spec.preset else {}
-        for jname, euler in spec.joint_rotations.items():
+        for jname_raw, euler in spec.joint_rotations.items():
+            jname = resolve_joint_name(jname_raw)
             if jname not in JOINT_PARENTS:
                 raise ValidationError(
-                    f"Unknown joint '{jname}' for character '{spec.name}'. "
+                    f"Unknown joint '{jname_raw}' for character '{spec.name}'. "
                     f"Valid joints: {JOINT_ORDER}"
                 )
             if len(euler) != 3:
-                raise ValidationError(f"Joint rotation for '{jname}' must have 3 angles [rx, ry, rz]")
+                raise ValidationError(f"Joint rotation for '{jname_raw}' must have 3 angles [rx, ry, rz]")
             rot_dict[jname] = [float(euler[0]), float(euler[1]), float(euler[2])]
 
         world_pos = np.array(spec.position, dtype=np.float64)
@@ -236,11 +332,13 @@ class HumanoidSkeleton:
         # Apply optional IK targets
         self._apply_ik_targets(joints_w, spec.ik_targets)
 
-        if spec.lock_feet_to_ground:
+        if spec.lock_feet_to_ground and spec.lock_feet_to_ground not in {"off", "none", "false"}:
+            eff_ground_y = 0.0 if str(spec.lock_feet_to_ground).strip().lower() == "clamp" else float(spec.position[1])
             joints_w = lock_feet_to_ground(
                 joints_w,
                 sole_thickness=0.042 * self.height_scale,
-                ground_y=float(spec.position[1]),
+                ground_y=eff_ground_y,
+                mode=spec.lock_feet_to_ground,
             )
 
         return PosedCharacter(

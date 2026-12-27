@@ -1,12 +1,15 @@
-"""3D Cinematic Lighting Engine: Kelvin blackbody colors, Key/Fill/Rim/Point/Spot, flicker, shadows, god-rays."""
+"""3D Cinematic Lighting Engine: Kelvin blackbody, animated lights, unified portal sweeps, ambient-tinted shadows, shafts."""
 
 from __future__ import annotations
 
+import copy
 import math
+from typing import Any
 
 import cv2
 import numpy as np
 
+from ..cinema.motion import KeyframeTrack, VectorKeyframeTrack
 from ..core.types import LightSpec
 
 
@@ -59,6 +62,104 @@ def flicker_factor(t: float, amp: float, hz: float = 6.5, seed: int = 42) -> flo
     return float(max(0.15, 1.0 + amp * wave))
 
 
+def evaluate_light_at(light: LightSpec, t: float) -> LightSpec:
+    """
+    Thread-safe pure evaluator returning a frame-specific LightSpec with all keyframe tracks
+    resolved at time t (intensity, color_kelvin, radius, volumetric, position, direction, target).
+    """
+    if not light.keyframes:
+        return light
+
+    lt = copy.copy(light)
+    kf = light.keyframes
+
+    def _eval_scalar(key: str, default: float) -> float:
+        entries = kf.get(key)
+        if not isinstance(entries, list) or not entries:
+            return default
+        return KeyframeTrack(entries, default_value=default).evaluate(t)
+
+    def _eval_vec3(vec_key: str, comp_keys: tuple[str, str, str], base: tuple[float, float, float]) -> tuple[float, float, float]:
+        if isinstance(kf.get(vec_key), list) and kf[vec_key]:
+            v = VectorKeyframeTrack(kf[vec_key], default_value=base).evaluate(t)
+            return (float(v[0]), float(v[1]), float(v[2]))
+        return (
+            _eval_scalar(comp_keys[0], base[0]),
+            _eval_scalar(comp_keys[1], base[1]),
+            _eval_scalar(comp_keys[2], base[2]),
+        )
+
+    lt.intensity = _eval_scalar("intensity", lt.intensity)
+    if lt.color_kelvin is not None or "color_kelvin" in kf:
+        lt.color_kelvin = _eval_scalar("color_kelvin", lt.color_kelvin or 5600.0)
+    lt.radius = max(0.05, _eval_scalar("radius", lt.radius))
+    lt.volumetric = max(0.0, _eval_scalar("volumetric", lt.volumetric))
+    lt.shadow_opacity = float(np.clip(_eval_scalar("shadow_opacity", lt.shadow_opacity), 0.0, 1.0))
+    lt.inner_cone_deg = _eval_scalar("inner_cone_deg", lt.inner_cone_deg)
+    lt.outer_cone_deg = _eval_scalar("outer_cone_deg", lt.outer_cone_deg)
+    lt.rim_power = max(0.5, _eval_scalar("rim_power", lt.rim_power))
+    lt.position = _eval_vec3("position", ("pos_x", "pos_y", "pos_z"), lt.position)
+    lt.direction = _eval_vec3("direction", ("dir_x", "dir_y", "dir_z"), lt.direction)
+    lt.target = _eval_vec3("target", ("target_x", "target_y", "target_z"), lt.target)
+    return lt
+
+
+def evaluate_lights_at(lights: list[LightSpec], t: float) -> list[LightSpec]:
+    """Return thread-safe per-frame LightSpec list evaluated at time t."""
+    return [evaluate_light_at(lt, t) for lt in lights]
+
+
+def build_portal_mask(
+    h: int,
+    w: int,
+    light: LightSpec,
+    prop_anchors: dict[str, Any] | None = None,
+) -> np.ndarray | None:
+    """
+    Build a unified continuous [0..1] portal/light-sweep mask for a light source:
+      - If `light.portal_quad` is set: soft polygon aperture mask.
+      - If `light.sweep_anchor` is set (e.g. `"door.far_edge"`): continuous half-plane mask
+        aligned directly to the moving prop's far edge with smooth penumbra `sweep_softness_px`
+        (eliminates mid-transition mask splits).
+    """
+    if light.sweep_anchor and prop_anchors:
+        anchor_key = light.sweep_anchor
+        edge = prop_anchors.get(anchor_key)
+        if edge is None and "." not in anchor_key:
+            edge = prop_anchors.get(f"{anchor_key}.far_edge")
+        if edge is not None:
+            (x0, y0), (x1, y1) = edge
+            # Line equation along moving edge: compute signed distance perpendicular to edge
+            ex, ey = float(x1 - x0), float(y1 - y0)
+            elen = max(1e-5, math.hypot(ex, ey))
+            # Unit normal to the edge
+            nx, ny = -ey / elen, ex / elen
+            # Orient normal toward the requested illuminated side
+            side = light.sweep_side.lower()
+            if side == "left" and nx > 0:
+                nx, ny = -nx, -ny
+            elif side == "right" and nx < 0:
+                nx, ny = -nx, -ny
+            elif side == "top" and ny > 0:
+                nx, ny = -nx, -ny
+            elif side == "bottom" and ny < 0:
+                nx, ny = -nx, -ny
+
+            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+            signed_dist = (xx - float(x0)) * nx + (yy - float(y0)) * ny
+            soft = max(2.0, float(light.sweep_softness_px))
+            u = np.clip((signed_dist + soft * 0.5) / soft, 0.0, 1.0)
+            return (u * u * (3.0 - 2.0 * u)).astype(np.float32)
+
+    if light.portal_quad and len(light.portal_quad) >= 3:
+        m = np.zeros((h, w), dtype=np.float32)
+        cv2.fillPoly(m, [np.round(np.array(light.portal_quad, dtype=np.float32)).astype(np.int32)], 1.0)
+        soft = max(1.0, float(light.sweep_softness_px) * 0.45)
+        return cv2.GaussianBlur(m, (0, 0), soft)
+
+    return None
+
+
 def compute_linework_mask(bgr: np.ndarray) -> np.ndarray:
     """
     Detect crisp dark hand-drawn ink outlines [0..1] (1 = ink line, 0 = painted interior)
@@ -66,7 +167,6 @@ def compute_linework_mask(bgr: np.ndarray) -> np.ndarray:
     """
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
     dark = np.clip((0.26 - gray) / 0.18, 0.0, 1.0)
-    # Local dark valley detection (ink strokes darker than immediate neighborhood)
     local_mean = cv2.GaussianBlur(gray, (0, 0), 3.0)
     valley = np.clip((local_mean - gray - 0.06) / 0.14, 0.0, 1.0)
     return np.clip(np.maximum(dark * 0.85, valley * 0.90), 0.0, 1.0)
@@ -80,12 +180,14 @@ def relight_layer(
     t: float = 0.0,
     alpha: np.ndarray | None = None,
     strength: float = 1.0,
+    prop_anchors: dict[str, Any] | None = None,
 ) -> np.ndarray:
     """
     Apply physically inspired 3D multi-light shading to a 2D painterly layer (BGR uint8)
     using its view-space normal map [H,W,3] and depth map [H,W].
 
-    Preserves hand-drawn ink outlines and restricts computation to tight alpha ROI when alpha is given.
+    Preserves hand-drawn ink outlines, supports unified portal/sweep masks, and restricts
+    computation to tight alpha ROI when alpha is given.
     """
     if not lights or strength <= 1e-5:
         return bgr.copy()
@@ -111,7 +213,6 @@ def relight_layer(
     albedo = sub_bgr.astype(np.float32) * (1.0 / 255.0)
     nx, ny, nz_n = sub_n[:, :, 0], sub_n[:, :, 1], sub_n[:, :, 2]
 
-    # Normalized full-frame screen coordinates inside the ROI
     xs = (np.arange(x0, x1, dtype=np.float32) / max(1.0, float(full_w - 1)))[None, :]
     ys = (np.arange(y0, y1, dtype=np.float32) / max(1.0, float(full_h - 1)))[:, None]
     aspect = float(full_w) / max(1.0, float(full_h))
@@ -134,16 +235,24 @@ def relight_layer(
         inten = float(light.intensity) * flicker_factor(t, light.flicker_amp, light.flicker_hz, light.flicker_seed)
         kind = light.kind.lower()
 
+        portal_full = build_portal_mask(full_h, full_w, light, prop_anchors=prop_anchors)
+        portal_roi = portal_full[y0:y1, x0:x1] if portal_full is not None else None
+
         if kind == "ambient":
             has_ambient = True
             hemi = 0.80 + 0.20 * np.clip(ny * 0.5 + 0.5, 0.0, 1.0)
-            diffuse_accum += hemi[:, :, None] * (col * inten)[None, None, :]
+            contrib = hemi[:, :, None] * (col * inten)[None, None, :]
+            if portal_roi is not None:
+                contrib *= portal_roi[:, :, None]
+            diffuse_accum += contrib
 
         elif kind == "directional":
             ld = np.array(light.direction, dtype=np.float32)
             ld /= max(1e-6, float(np.linalg.norm(ld)))
             ndotl = nx * ld[0] + ny * ld[1] + nz_n * ld[2]
             wrap = np.clip((ndotl + 0.28) * (1.0 / 1.28), 0.0, 1.0)
+            if portal_roi is not None:
+                wrap = wrap * portal_roi
             diffuse_accum += wrap[:, :, None] * (col * inten)[None, None, :]
 
         elif kind == "point":
@@ -157,7 +266,10 @@ def relight_layer(
             wrap = np.clip((ndotl + 0.25) * (1.0 / 1.25), 0.0, 1.0)
             inv_r2 = 1.0 / (max(0.08, float(light.radius)) ** 2)
             atten = 1.0 / (1.0 + dist2 * inv_r2)
-            diffuse_accum += (wrap * atten)[:, :, None] * (col * inten)[None, None, :]
+            term = wrap * atten
+            if portal_roi is not None:
+                term = term * portal_roi
+            diffuse_accum += term[:, :, None] * (col * inten)[None, None, :]
 
         elif kind == "spot":
             lx, ly, lz = [float(v) for v in light.position]
@@ -181,16 +293,20 @@ def relight_layer(
             wrap = np.clip((ndotl + 0.22) * (1.0 / 1.22), 0.0, 1.0)
             inv_r2 = 1.0 / (max(0.10, float(light.radius)) ** 2)
             atten = 1.0 / (1.0 + dist2 * inv_r2)
-            diffuse_accum += (wrap * atten * cone)[:, :, None] * (col * inten)[None, None, :]
+            term = wrap * atten * cone
+            if portal_roi is not None:
+                term = term * portal_roi
+            diffuse_accum += term[:, :, None] * (col * inten)[None, None, :]
 
         elif kind == "rim":
             ld = np.array(light.direction, dtype=np.float32)
             ld /= max(1e-6, float(np.linalg.norm(ld)))
-            # Fast quadratic/cubic fresnel approximation when rim_power ~ 2..3
             one_minus_nz = np.clip(1.0 - np.clip(nz_n, 0.0, 1.0), 0.0, 1.0)
             fresnel = np.power(one_minus_nz, float(light.rim_power))
             side_gate = np.clip(nx * ld[0] + ny * ld[1] + 0.35, 0.0, 1.0)
             rim_val = np.clip(fresnel * side_gate * 1.15 + edge_band * side_gate * 0.55, 0.0, 1.0)
+            if portal_roi is not None:
+                rim_val = rim_val * portal_roi
             rim_layer = rim_val[:, :, None] * (col * inten)[None, None, :]
             if light.rim_preserve_lines:
                 rim_layer *= (1.0 - linework * 0.85)
@@ -216,55 +332,93 @@ def render_cast_shadows(
     foreground_alphas: list[np.ndarray],
     lights: list[LightSpec],
     t: float = 0.0,
+    shadow_ground_ys: list[float | None] | None = None,
 ) -> np.ndarray:
     """
-    Project soft directional/point cast shadows from foreground character silhouettes onto
-    the background ground plane anchored at each character's bottom-most foot pixel.
-    Uses quarter-resolution Gaussian feathering for 16x speed at 1080p with identical softness.
+    Project soft directional/point/spot cast silhouette shadows from foreground layers onto
+    the background ground plane:
+      - Anchors to true `ground_y` when supplied (airborne/jumping figures keep shadows grounded
+        and softened by altitude instead of floating into the air).
+      - Supports both backward (+Z key) and forward-toward-camera (-Z backlit) shadow projection.
+      - Tints cast shadows gently with the scene ambient color rather than flat gray.
     """
     shadow_lights = [lt for lt in lights if lt.cast_shadow and lt.kind.lower() in {"directional", "point", "spot"}]
     if not shadow_lights or not foreground_alphas:
         return bg_bgr
 
+    # Derive subtle ambient shadow tint from ambient light if present
+    amb_light = next((lt for lt in lights if lt.kind.lower() == "ambient"), None)
+    amb_bgr = _light_color_bgr(amb_light) if amb_light is not None else np.array([1.0, 1.0, 1.0], dtype=np.float32)
+
     h, w = bg_bgr.shape[:2]
     scale = 0.25 if max(h, w) >= 960 else 0.5
     sh, sw = max(32, int(round(h * scale))), max(32, int(round(w * scale)))
     total_shadow_s = np.zeros((sh, sw), dtype=np.float32)
+    tint_accum_s = np.zeros((sh, sw, 3), dtype=np.float32)
 
-    for alpha in foreground_alphas:
+    for idx, alpha in enumerate(foreground_alphas):
         a_u8 = alpha if alpha.dtype == np.uint8 else np.clip(alpha * 255.0, 0, 255).astype(np.uint8)
         a_small = cv2.resize(a_u8, (sw, sh), interpolation=cv2.INTER_AREA).astype(np.float32) * (1.0 / 255.0)
         ys, xs = np.nonzero(a_small > 0.25)
         if len(ys) < 4:
             continue
-        foot_y = float(np.percentile(ys, 98.5))
-        foot_x = float(np.mean(xs[ys >= foot_y - 6.0])) if np.any(ys >= foot_y - 6.0) else float(np.mean(xs))
+        char_foot_y = float(np.percentile(ys, 98.5))
+        char_foot_x = float(np.mean(xs[ys >= char_foot_y - 6.0])) if np.any(ys >= char_foot_y - 6.0) else float(np.mean(xs))
+
+        # True floor anchor if provided (keeps shadow planted when character is airborne!)
+        ground_y_full = shadow_ground_ys[idx] if (shadow_ground_ys and idx < len(shadow_ground_ys)) else None
+        if ground_y_full is not None:
+            anchor_y = float(ground_y_full) * scale
+            airborne_px = max(0.0, anchor_y - char_foot_y)
+        else:
+            anchor_y = char_foot_y
+            airborne_px = 0.0
 
         for light in shadow_lights:
             if light.kind.lower() == "directional":
-                lx, ly = float(light.direction[0]), float(light.direction[1])
+                lx, ly, lz = float(light.direction[0]), float(light.direction[1]), float(light.direction[2])
             else:
-                lx = float(light.position[0]) - (foot_x / max(1.0, float(sw)))
-                ly = max(0.15, (foot_y / max(1.0, float(sh))) - float(light.position[1]))
+                lx = float(light.position[0]) - (char_foot_x / max(1.0, float(sw)))
+                ly = max(0.15, (anchor_y / max(1.0, float(sh))) - float(light.position[1]))
+                lz = float(light.position[2])
 
-            skew_x = float(np.clip(-lx / max(0.25, abs(ly) + 0.35), -1.8, 1.8))
-            scale_y = float(np.clip(0.24 + 0.16 * (1.0 - min(1.0, abs(ly))), 0.16, 0.42))
+            skew_x = float(np.clip(-lx / max(0.25, abs(ly) + 0.35), -2.0, 2.0))
+            base_sy = float(np.clip(0.24 + 0.18 * (1.0 - min(1.0, abs(ly))), 0.16, 0.46))
+            # Backlit (lz < -0.15) projects shadow forward toward camera (negative scale_y flips downward below anchor_y)
+            scale_y = -base_sy if lz < -0.15 else base_sy
 
+            # Horizontal shift from jump altitude along light ray
+            jump_shift_x = skew_x * airborne_px
             m_sh = np.array(
                 [
-                    [1.0, skew_x, -skew_x * foot_y],
-                    [0.0, scale_y, foot_y * (1.0 - scale_y)],
+                    [1.0, skew_x, -skew_x * char_foot_y + jump_shift_x],
+                    [0.0, scale_y, anchor_y - scale_y * char_foot_y],
                 ],
                 dtype=np.float32,
             )
             proj = cv2.warpAffine(a_small, m_sh, (sw, sh), flags=cv2.INTER_LINEAR, borderValue=0.0)
-            soft = max(1.0, float(light.shadow_softness) * scale)
+            # Soften & slightly fade shadow when character lifts off ground
+            soft = max(1.0, (float(light.shadow_softness) + airborne_px * 1.4) * scale)
             proj = cv2.GaussianBlur(proj, (0, 0), soft)
+            alt_fade = 1.0 / (1.0 + airborne_px * 0.035)
             flk = flicker_factor(t, light.flicker_amp * 0.4, light.flicker_hz, light.flicker_seed)
-            total_shadow_s = np.maximum(total_shadow_s, proj * float(light.shadow_opacity) * flk)
+            sh_w = proj * float(light.shadow_opacity) * flk * alt_fade
 
-    total_shadow = cv2.resize(total_shadow_s, (w, h), interpolation=cv2.INTER_LINEAR)
-    out = bg_bgr.astype(np.float32) * (1.0 - np.clip(total_shadow, 0.0, 0.78)[:, :, None])
+            if light.shadow_color_rgb is not None:
+                sr, sg, sb = light.shadow_color_rgb
+                sh_col = np.array([sb, sg, sr], dtype=np.float32)
+            else:
+                # Subtle ambient sky color tint in shadows (cooler shadows under warm sunlight)
+                sh_col = amb_bgr * 0.22
+
+            better = sh_w > total_shadow_s
+            total_shadow_s = np.where(better, sh_w, total_shadow_s)
+            tint_accum_s = np.where(better[:, :, None], sh_col[None, None, :], tint_accum_s)
+
+    total_shadow = np.clip(cv2.resize(total_shadow_s, (w, h), interpolation=cv2.INTER_LINEAR), 0.0, 0.78)[:, :, None]
+    tint_full = cv2.resize(tint_accum_s, (w, h), interpolation=cv2.INTER_LINEAR)
+    base = bg_bgr.astype(np.float32)
+    out = base * (1.0 - total_shadow) + (base * tint_full) * total_shadow
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
@@ -272,8 +426,9 @@ def apply_volumetric_shafts(
     frame_bgr: np.ndarray,
     lights: list[LightSpec],
     t: float = 0.0,
+    prop_anchors: dict[str, Any] | None = None,
 ) -> np.ndarray:
-    """Add smooth atmospheric volumetric glow / light shafts evaluated at quarter resolution for speed."""
+    """Add smooth atmospheric volumetric glow / portal-clipped light shafts evaluated at quarter resolution."""
     vol_lights = [lt for lt in lights if lt.volumetric > 1e-4]
     if not vol_lights:
         return frame_bgr
@@ -307,6 +462,12 @@ def apply_volumetric_shafts(
             cos_b = (dx * bdir[0] + dy * bdir[1]) / dist
             beam = np.clip((cos_b - 0.65) / 0.35, 0.0, 1.0) ** 2
             glow = glow * (0.35 + 0.65 * beam)
+
+        portal = build_portal_mask(h, w, light, prop_anchors=prop_anchors)
+        if portal is not None:
+            portal_s = cv2.resize(portal, (sw, sh), interpolation=cv2.INTER_AREA)
+            glow = glow * portal_s
+
         accum_s += glow[:, :, None] * (col * float(light.volumetric) * flk * 0.35)[None, None, :]
 
     accum = cv2.resize(np.clip(accum_s, 0.0, 0.85), (w, h), interpolation=cv2.INTER_LINEAR)

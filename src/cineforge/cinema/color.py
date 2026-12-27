@@ -241,21 +241,79 @@ def apply_film_grain(
     return np.clip(rgb + delta, 0.0, 1.0)
 
 
+def match_color_lab(
+    bgr: np.ndarray,
+    ref_bgr: np.ndarray,
+    strength: float = 0.65,
+) -> np.ndarray:
+    """
+    Softly align a frame's exposure, warmth, and contrast to a reference angle in CIE-Lab space
+    so consecutive cuts share consistent color balance before filmic tone mapping.
+    """
+    s = float(np.clip(strength, 0.0, 1.0))
+    if s <= 1e-4:
+        return bgr
+    src_lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    ref_lab = cv2.cvtColor(ref_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+
+    src_mean = src_lab.mean(axis=(0, 1), keepdims=True)
+    src_std = np.maximum(src_lab.std(axis=(0, 1), keepdims=True), 4.0)
+    ref_mean = ref_lab.mean(axis=(0, 1), keepdims=True)
+    ref_std = np.maximum(ref_lab.std(axis=(0, 1), keepdims=True), 4.0)
+
+    # Clamp std ratio so extreme close-ups don't over-stretch shadows or blow highlights
+    ratio = np.clip(ref_std / src_std, 0.72, 1.38)
+    matched = (src_lab - src_mean) * ratio + ref_mean
+    blended = np.clip(src_lab * (1.0 - s) + matched * s, 0.0, 255.0).astype(np.uint8)
+    return cv2.cvtColor(blended, cv2.COLOR_LAB2BGR)
+
+
 class CinemaColorPipeline:
-    """End-to-end cinematic color grading pipeline (Preset -> Exposure -> 3-way -> ToneMap -> LUT -> Halation -> Grain)."""
+    """End-to-end cinematic color grading pipeline (ColorMatch -> Preset -> Exposure -> 3-way -> ToneMap -> LUT -> Halation -> Grain)."""
 
     def __init__(self, config: ColorGradeConfig) -> None:
+        from ..core.image_io import load_bgr
+        from .motion import KeyframeTrack
+
         self.config = self._resolve_preset(config)
         self.lut = CubeLUT.from_file(self.config.lut_path) if self.config.lut_path else None
+        self._match_ref_stats: tuple[np.ndarray, np.ndarray] | None = None
+        if self.config.color_match_ref and self.config.color_match_strength > 1e-4:
+            ref_img = load_bgr(self.config.color_match_ref)
+            ref_small = cv2.resize(ref_img, (320, 180), interpolation=cv2.INTER_AREA)
+            ref_lab = cv2.cvtColor(ref_small, cv2.COLOR_BGR2LAB).astype(np.float32)
+            self._match_ref_stats = (
+                ref_lab.mean(axis=(0, 1), keepdims=True),
+                np.maximum(ref_lab.std(axis=(0, 1), keepdims=True), 4.0),
+            )
+
+        self._tracks: dict[str, KeyframeTrack] = {
+            k: KeyframeTrack(v)
+            for k, v in (self.config.keyframes or {}).items()
+            if isinstance(v, list) and v
+        }
         # Precompute 256-entry per-channel float32 LUT for exposure + lift/gamma/gain + ACES/Reinhard/contrast!
-        # Gives 15x speedup over per-pixel pow() on 1080p frames with zero precision loss for uint8 inputs.
-        self._channel_lut = self._build_1d_lut()
+        # Disabled when exposure or contrast is animated via keyframes.
+        has_dynamic_curve = "exposure" in self._tracks or "contrast" in self._tracks
+        self._channel_lut = None if has_dynamic_curve else self._build_1d_lut()
+
+    def _apply_cached_color_match(self, bgr: np.ndarray) -> np.ndarray:
+        if self._match_ref_stats is None:
+            return bgr
+        s = float(np.clip(self.config.color_match_strength, 0.0, 1.0))
+        ref_mean, ref_std = self._match_ref_stats
+        src_lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+        src_mean = src_lab.mean(axis=(0, 1), keepdims=True)
+        src_std = np.maximum(src_lab.std(axis=(0, 1), keepdims=True), 4.0)
+        ratio = np.clip(ref_std / src_std, 0.72, 1.38)
+        matched = (src_lab - src_mean) * ratio + ref_mean
+        blended = np.clip(src_lab * (1.0 - s) + matched * s, 0.0, 255.0).astype(np.uint8)
+        return cv2.cvtColor(blended, cv2.COLOR_LAB2BGR)
 
     def _build_1d_lut(self) -> np.ndarray | None:
         cfg = self.config
         tm = cfg.tone_mapper.lower()
         if tm == "agx":
-            # AgX mixes cross-channel inset/outset matrices -> evaluated in 3D RGB
             return None
         ramp = np.linspace(0.0, 1.0, 256, dtype=np.float32)
         out = np.zeros((256, 3), dtype=np.float32)
@@ -306,48 +364,74 @@ class CinemaColorPipeline:
             halation_radius=cfg.halation_radius,
             grain_strength=cfg.grain_strength if cfg.grain_strength != 0.0 else float(p["grain_strength"]),
             grain_size=cfg.grain_size,
+            color_match_ref=cfg.color_match_ref,
+            color_match_strength=cfg.color_match_strength,
+            keyframes=dict(cfg.keyframes or {}),
         )
 
-    def process(self, bgr: np.ndarray, frame_index: int = 0) -> np.ndarray:
+    def process(self, bgr: np.ndarray, frame_index: int = 0, t: float | None = None) -> np.ndarray:
         """Process a uint8 BGR frame through the full cinema color pipeline."""
         cfg = self.config
+        if self._match_ref_stats is not None:
+            bgr = self._apply_cached_color_match(bgr)
+
+        eval_t = float(t) if t is not None else float(frame_index) / 24.0
+        exposure = self._tracks["exposure"].evaluate(eval_t) if "exposure" in self._tracks else cfg.exposure
+        contrast = self._tracks["contrast"].evaluate(eval_t) if "contrast" in self._tracks else cfg.contrast
+        saturation = self._tracks["saturation"].evaluate(eval_t) if "saturation" in self._tracks else cfg.saturation
+        halation_str = (
+            self._tracks["halation_strength"].evaluate(eval_t)
+            if "halation_strength" in self._tracks
+            else cfg.halation_strength
+        )
 
         if self._channel_lut is not None:
-            # Instantaneous table lookup for Exposure + 3-way + ACES/Reinhard + Contrast
             rgb = np.empty(bgr.shape, dtype=np.float32)
             rgb[:, :, 0] = self._channel_lut[bgr[:, :, 2], 0]
             rgb[:, :, 1] = self._channel_lut[bgr[:, :, 1], 1]
             rgb[:, :, 2] = self._channel_lut[bgr[:, :, 0], 2]
         else:
             rgb = bgr[:, :, ::-1].astype(np.float32) * (1.0 / 255.0)
-            if abs(cfg.exposure) > 1e-5:
-                rgb = rgb * float(2.0 ** cfg.exposure)
+            if abs(exposure) > 1e-5:
+                rgb = rgb * float(2.0 ** exposure)
             lift = np.array(cfg.lift, dtype=np.float32)[None, None, :]
             gamma = np.maximum(np.array(cfg.gamma, dtype=np.float32)[None, None, :], 0.1)
             gain = np.array(cfg.gain, dtype=np.float32)[None, None, :]
             rgb = np.maximum(rgb * gain + lift, 0.0)
             if np.any(np.abs(gamma - 1.0) > 1e-4):
                 rgb = np.power(np.clip(rgb, 0.0, 4.0), 1.0 / gamma)
-            lin = np.power(np.clip(rgb, 0.0, 4.0), 2.2)
-            mapped = tone_map_agx(lin * 1.15)
-            rgb = np.power(np.clip(mapped, 0.0, 1.0), 1.0 / 2.2)
-            if abs(cfg.contrast - 1.0) > 1e-4:
-                rgb = np.clip((rgb - 0.5) * float(cfg.contrast) + 0.5, 0.0, 1.0)
+            tm = cfg.tone_mapper.lower()
+            if tm == "agx":
+                lin = np.power(np.clip(rgb, 0.0, 4.0), 2.2)
+                mapped = tone_map_agx(lin * 1.15)
+                rgb = np.power(np.clip(mapped, 0.0, 1.0), 1.0 / 2.2)
+            elif tm == "aces":
+                lin = np.power(np.clip(rgb, 0.0, 4.0), 2.2)
+                mapped = tone_map_aces(lin * 1.18)
+                rgb = np.power(np.clip(mapped, 0.0, 1.0), 1.0 / 2.2)
+            elif tm == "reinhard":
+                lin = np.power(np.clip(rgb, 0.0, 4.0), 2.2)
+                mapped = tone_map_reinhard(lin * 1.35)
+                rgb = np.power(np.clip(mapped, 0.0, 1.0), 1.0 / 2.2)
+            else:
+                rgb = np.clip(rgb, 0.0, 1.0)
+            if abs(contrast - 1.0) > 1e-4:
+                rgb = np.clip((rgb - 0.5) * float(contrast) + 0.5, 0.0, 1.0)
 
         # Saturation around mid-gray luma
-        if abs(cfg.saturation - 1.0) > 1e-4:
+        if abs(saturation - 1.0) > 1e-4:
             luma = (0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2])[:, :, None]
-            rgb = np.clip(luma + (rgb - luma) * float(cfg.saturation), 0.0, 1.0)
+            rgb = np.clip(luma + (rgb - luma) * float(saturation), 0.0, 1.0)
 
         # Optional .cube 3D LUT
         if self.lut is not None:
             rgb = self.lut.apply(rgb, strength=cfg.lut_strength)
 
         # Optical halation
-        if cfg.halation_strength > 1e-5:
+        if halation_str > 1e-5:
             rgb = apply_halation(
                 rgb,
-                strength=cfg.halation_strength,
+                strength=halation_str,
                 threshold=cfg.halation_threshold,
                 radius=cfg.halation_radius,
             )

@@ -73,7 +73,9 @@ def _synthesize_preset_chunked(
         shape += float(w) * np.exp(-0.5 * ((freqs - float(center)) / max(5.0, float(bw))) ** 2)
     shape[0] = 0.0  # Remove DC offset
 
-    rng = np.random.RandomState(seed + abs(hash(kind)) % 10000)
+    import zlib
+
+    rng = np.random.RandomState(seed + zlib.crc32(kind.encode("utf-8")) % 10000)
     out = np.zeros(total_samples + block, dtype=np.float32)
 
     pos = 0
@@ -135,6 +137,8 @@ def generate_ambience_wav(
 ) -> Path:
     """Write an organic ambient WAV bed to disk using chunked overlap-add synthesis."""
     bed = synthesize_ambience_array(total_dur, scene_spans, sr=sr)
+    if not np.all(np.isfinite(bed)):
+        raise ValidationError("Synthesized ambience contains NaN or Inf values")
     pcm = np.clip(bed * 32767.0, -32767, 32767).astype(np.int16)
     p = Path(out_wav)
     p.parent.mkdir(parents=True, exist_ok=True)

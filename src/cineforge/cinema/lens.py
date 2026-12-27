@@ -91,6 +91,23 @@ def apply_depth_of_field(
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
+def evaluate_lens_at(lens: LensConfig, t: float) -> LensConfig:
+    """Return a frame-evaluated LensConfig with optional keyframe tracks resolved at time t."""
+    if not lens.keyframes:
+        return lens
+    import copy
+
+    from .motion import KeyframeTrack
+
+    out = copy.copy(lens)
+    kf = lens.keyframes
+    for attr in ("vignette_strength", "vignette_softness", "focus_depth", "dof_aperture", "handheld_amp_px"):
+        entries = kf.get(attr)
+        if isinstance(entries, list) and entries:
+            setattr(out, attr, KeyframeTrack(entries, default_value=float(getattr(out, attr))).evaluate(t))
+    return out
+
+
 def apply_lens_effects(
     bgr: np.ndarray,
     lens: LensConfig,
