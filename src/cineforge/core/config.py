@@ -422,6 +422,13 @@ def parse_shot_config(
         auto_level_transients=bool(au.get("auto_level_transients", False)),
         dynamic_jump_warn_db=float(au.get("dynamic_jump_warn_db", 20.0)),
         skip_loudnorm=bool(au.get("skip_loudnorm", False)),
+        soniforge_manifest=resolve_path(au.get("soniforge_manifest"), base_dir),
+        soundscape=au.get("soundscape"),
+        soundscape_gain=float(au.get("soundscape_gain", 1.0)),
+        room_preset=au.get("room_preset"),
+        room_mix=float(au.get("room_mix", 0.25)),
+        voice_fx=au.get("voice_fx"),
+        export_stems_dir=resolve_path(au.get("export_stems_dir"), base_dir),
     )
 
     lb = _parse_light_blockout(data.get("light_blockout"))
@@ -482,6 +489,8 @@ def parse_sequence_config(data: dict[str, Any], base_dir: Path | None = None) ->
     return SequenceConfig(
         shots=shots,
         ambience_spans=list(data.get("ambience_spans", []) or []),
+        soundscape_spans=list(data.get("soundscape_spans", []) or []),
+        audio_master_manifest=resolve_path(data.get("audio_master_manifest"), base_dir),
         color_lock=color_lock,
         lens_lock=lens_lock,
         light_blockout=lb,

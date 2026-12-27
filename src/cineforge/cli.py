@@ -281,37 +281,68 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 def _cmd_presets(args: argparse.Namespace) -> int:
     from .audio.ambience import AMBIENCE_PRESETS
+    from .audio.soniforge_bridge import (
+        get_soniforge_presets,
+        get_soniforge_version,
+        is_soniforge_available,
+    )
     from .cinema.color import COLOR_PRESETS
     from .cinema.motion import EASING_PRESETS
     from .pose3d.camera3d import CAMERA_PRESETS
     from .pose3d.cycles import LOCOMOTION_CYCLES
     from .pose3d.skeleton import PROPORTION_PRESETS
 
-    print(
-        json.dumps(
-            {
-                "pose_presets": sorted(POSE_PRESETS),
-                "locomotion_cycles": sorted(LOCOMOTION_CYCLES),
-                "camera_presets": sorted(CAMERA_PRESETS),
-                "proportion_presets": sorted(PROPORTION_PRESETS),
-                "color_presets": sorted(COLOR_PRESETS),
-                "tone_mappers": ["aces", "agx", "reinhard", "none"],
-                "easing_presets": list(EASING_PRESETS),
-                "ambience_presets": sorted(AMBIENCE_PRESETS),
-                "contact_socket_modes": ["off", "x_only", "rigid_2d", "tps_micro_reach"],
-                "ground_lock_modes": ["pin", "clamp", "off"],
-                "loudnorm_modes": ["two_pass", "single_pass", "off"],
-            },
-            indent=2,
-        )
+    payload = {
+        "pose_presets": sorted(POSE_PRESETS),
+        "locomotion_cycles": sorted(LOCOMOTION_CYCLES),
+        "camera_presets": sorted(CAMERA_PRESETS),
+        "proportion_presets": sorted(PROPORTION_PRESETS),
+        "color_presets": sorted(COLOR_PRESETS),
+        "tone_mappers": ["aces", "agx", "reinhard", "none"],
+        "easing_presets": list(EASING_PRESETS),
+        "ambience_presets": sorted(AMBIENCE_PRESETS),
+        "contact_socket_modes": ["off", "x_only", "rigid_2d", "tps_micro_reach"],
+        "ground_lock_modes": ["pin", "clamp", "off"],
+        "loudnorm_modes": ["two_pass", "single_pass", "off"],
+        "soniforge_installed": is_soniforge_available(),
+        "soniforge_version": get_soniforge_version(),
+    }
+    sf_pre = get_soniforge_presets()
+    if sf_pre:
+        payload["soniforge"] = sf_pre
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def _cmd_audio_spot(args: argparse.Namespace) -> int:
+    from .audio.soniforge_bridge import is_soniforge_available, spot_cineforge_audio
+
+    manifest = spot_cineforge_audio(
+        args.manifest,
+        out_manifest=args.out,
+        surface=args.surface,
+        room_preset=args.room,
+        soundscape=args.soundscape,
     )
+    payload = {
+        "status": "ok",
+        "out_manifest": str(args.out),
+        "duration_s": manifest["duration"],
+        "foley_events_spotted": len(manifest.get("foley") or []),
+        "sfx_events_spotted": len(manifest.get("sfx") or []),
+        "dialogue_tracks": len(manifest.get("dialogue") or []),
+        "soniforge_installed": is_soniforge_available(),
+        "soundscape": manifest.get("soundscape"),
+        "room": manifest.get("room"),
+    }
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="cineforge",
-        description="CineForge v8.0 — Headless AI-native 2D/2.5D/3D Cinema Engine",
+        description="CineForge v8.1 — Headless AI-native 2D/2.5D/3D Cinema Engine (with pluggable SoniForge audio support)",
     )
     parser.add_argument("--version", action="version", version=f"cineforge {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -346,6 +377,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_align.add_argument("--pose-matched-scale", action="store_true", help="Scale each pose to its pose3d projected height instead of single uniform sheet scale")
     p_align.add_argument("--no-clean-alpha", action="store_true", help="Skip connected-component alpha cleanup")
     p_align.set_defaults(func=_cmd_sprite_align)
+
+    p_spot = sub.add_parser("audio-spot", help="Auto-spot frame-accurate footsteps, HingedPlane doors & stereo pan into a SoniForge audio manifest")
+    p_spot.add_argument("manifest", help="Path to CineForge shot.yaml or pose_map.json")
+    p_spot.add_argument("--out", "-o", required=True, help="Output SoniForge audio YAML manifest path")
+    p_spot.add_argument("--surface", default="concrete", choices=["concrete", "gravel", "wood", "metal", "sand", "water", "snow"], help="Footstep ground material (default: concrete)")
+    p_spot.add_argument("--room", default=None, help="Optional SoniForge room_preset (e.g. alley_slapback)")
+    p_spot.add_argument("--soundscape", default=None, help="Optional SoniForge soundscape (e.g. night_city)")
+    p_spot.set_defaults(func=_cmd_audio_spot)
 
     p_render = sub.add_parser("render", help="Render a full 2.5D/3D relit rigged or pose_map cinematic shot to MP4")
     p_render.add_argument("manifest", help="Path to shot YAML/JSON manifest")
@@ -383,11 +422,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_sch.add_argument("kind", choices=["pose", "shot", "sequence", "pose_map"], help="Manifest schema kind")
     p_sch.set_defaults(func=_cmd_schema)
 
-    p_init = sub.add_parser("init", help="Scaffold a starter CineForge v8.0 project with sample manifests")
+    p_init = sub.add_parser("init", help="Scaffold a starter CineForge v8.1 project with sample manifests")
     p_init.add_argument("directory", help="Target directory to create")
     p_init.set_defaults(func=_cmd_init)
 
-    p_pre = sub.add_parser("presets", help="List all built-in pose, locomotion cycle, camera, proportion, color, easing, and audio presets")
+    p_pre = sub.add_parser("presets", help="List all built-in pose, locomotion cycle, camera, proportion, color, easing, and audio/SoniForge presets")
     p_pre.set_defaults(func=_cmd_presets)
 
     return parser

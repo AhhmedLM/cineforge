@@ -241,7 +241,7 @@ class PropLayerSpec:
 
 @dataclass
 class AudioConfig:
-    """Audio mixing, Foley events, soft-knee dynamics, and -16 LUFS mastering configuration."""
+    """Audio mixing, Foley events, optional SoniForge bridge, soft-knee dynamics, and -16 LUFS mastering."""
 
     dialogue_tracks: list[dict[str, Any]] = field(default_factory=list)
     ambience_kind: str | None = None  # desert_wind | hearth_interior | high_wind | rain_soft | night_air
@@ -258,11 +258,19 @@ class AudioConfig:
     auto_level_transients: bool = False
     dynamic_jump_warn_db: float = 20.0
     skip_loudnorm: bool = False
+    # v8.1 optional SoniForge pluggable audio engine fields
+    soniforge_manifest: str | None = None
+    soundscape: str | dict[str, Any] | None = None
+    soundscape_gain: float = 1.0
+    room_preset: str | None = None
+    room_mix: float = 0.25
+    voice_fx: str | dict[str, Any] | None = None
+    export_stems_dir: str | None = None
 
 
 @dataclass
 class ShotConfig:
-    """Full shot specification for CineForge v8.0."""
+    """Full shot specification for CineForge v8.1."""
 
     duration: float
     bg_clean: str
@@ -307,6 +315,8 @@ class SequenceConfig:
 
     shots: list[dict[str, Any]] = field(default_factory=list)
     ambience_spans: list[dict[str, Any]] = field(default_factory=list)
+    soundscape_spans: list[dict[str, Any]] = field(default_factory=list)
+    audio_master_manifest: str | None = None
     color_lock: ColorGradeConfig | None = None
     lens_lock: LensConfig | None = None
     light_blockout: LightBlockoutConfig | None = None

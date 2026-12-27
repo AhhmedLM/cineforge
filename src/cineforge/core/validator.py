@@ -34,7 +34,8 @@ _POSE_TOP_KEYS = {
 }
 
 _SEQ_TOP_KEYS = {
-    "shots", "ambience_spans", "color_lock", "shot_grade", "lens_lock", "light_blockout",
+    "shots", "ambience_spans", "soundscape_spans", "audio_master_manifest",
+    "color_lock", "shot_grade", "lens_lock", "light_blockout",
     "target_lufs", "loudnorm_mode", "channels", "crf", "preset", "fps", "width", "height",
 }
 
@@ -64,6 +65,8 @@ _AUDIO_KEYS = {
     "sample_rate", "channels", "target_lufs", "aac_bitrate", "duck_ambience_db",
     "soft_knee_compressor", "loudnorm_mode", "auto_level_transients",
     "dynamic_jump_warn_db", "skip_loudnorm",
+    "soniforge_manifest", "soundscape", "soundscape_gain", "room_preset", "room_mix",
+    "voice_fx", "export_stems_dir",
 }
 
 _COLOR_KEYS = {
@@ -346,15 +349,22 @@ def validate_manifest(
             _check_unknown_keys(data["audio"], _AUDIO_KEYS, "audio", warnings)
             if check_assets:
                 for idx, ev in enumerate(cfg.audio.foley_events):
+                    if ev.get("sfx") or ev.get("layers") or ev.get("recipe"):
+                        continue
                     sp = ev.get("sample") or ev.get("path")
                     if not sp:
-                        errors.append(f"audio.foley_events[{idx}] missing 'sample' path")
+                        errors.append(f"audio.foley_events[{idx}] missing 'sample' path or 'sfx' preset")
                     elif not Path(sp).exists():
                         errors.append(f"audio.foley_events[{idx}]: missing audio file '{sp}'")
                 for idx, st in enumerate(cfg.audio.sfx_tracks):
+                    if st.get("sfx") or st.get("layers") or st.get("recipe"):
+                        continue
                     sp = st.get("path") or st.get("sample")
                     if sp and not Path(sp).exists():
                         errors.append(f"audio.sfx_tracks[{idx}]: missing audio file '{sp}'")
+            from ..audio.soniforge_bridge import validate_soniforge_audio_config
+
+            validate_soniforge_audio_config(cfg.audio, cfg.duration, check_assets, errors, warnings)
 
     elif resolved_kind == "pose":
         _check_unknown_keys(data, _POSE_TOP_KEYS, "pose", warnings)
@@ -426,6 +436,17 @@ def validate_manifest(
                                 shot_durs.append(float(sh_doc["duration"]))
                         except CineForgeError:
                             pass
+
+        if scfg.soundscape_spans or scfg.audio_master_manifest:
+            from ..audio.soniforge_bridge import is_soniforge_available
+
+            if not is_soniforge_available():
+                errors.append(
+                    "sequence uses SoniForge features (soundscape_spans / audio_master_manifest) "
+                    "but 'soniforge' is not installed. Run `pip install soniforge` or `pip install cineforge[audio]`."
+                )
+            elif check_assets and scfg.audio_master_manifest and not Path(scfg.audio_master_manifest).exists():
+                errors.append(f"audio_master_manifest: file not found '{scfg.audio_master_manifest}'")
 
         if len(shot_durs) >= 4 and (max(shot_durs) - min(shot_durs)) <= 0.15:
             avg_d = sum(shot_durs) / float(len(shot_durs))
@@ -551,7 +572,7 @@ def export_json_schema(kind: str) -> dict[str, Any]:
     if k == "sequence":
         return {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "title": "CineForge v8.0 Sequence Assembly Manifest",
+            "title": "CineForge v8.1 Sequence Assembly Manifest",
             "type": "object",
             "required": ["shots"],
             "properties": {
@@ -560,6 +581,8 @@ def export_json_schema(kind: str) -> dict[str, Any]:
                 "lens_lock": {"type": "object"},
                 "light_blockout": {"type": "object"},
                 "ambience_spans": {"type": "array", "items": {"type": "object"}},
+                "soundscape_spans": {"type": "array", "items": {"type": "object"}, "description": "Optional SoniForge multi-layer stereo soundscape spans."},
+                "audio_master_manifest": {"type": "string", "description": "Optional SoniForge sequence-level master audio manifest."},
                 "target_lufs": {"type": "number", "default": -16.0},
                 "loudnorm_mode": {"type": "string", "enum": ["two_pass", "single_pass", "off"]},
                 "channels": {"type": "integer", "enum": [1, 2]},
