@@ -51,6 +51,7 @@ from .core.types import (
 from .core.validator import ValidationReport, export_json_schema, validate_manifest
 from .pipeline import RenderShotResult, render_shot
 from .pose3d.camera3d import CAMERA_PRESETS, Camera3D
+from .pose3d.cycles import LOCOMOTION_CYCLES, build_locomotion_keyframes
 from .pose3d.dedup import PoseDedupResult, compute_pose_distance, run_pose_dedup
 from .pose3d.light_blockout import draw_light_blockout_overlay, resolve_light_blockout
 from .pose3d.presets import POSE_PRESETS
@@ -62,6 +63,7 @@ from .rig2d.sprite_align import (
     SpriteAlignResult,
     align_sprites_to_pose_map,
     apply_contact_socket,
+    build_ground_check_overlay,
     build_pose_qa_strip,
     clean_sprite_alpha,
     measure_sprite_anchors,
@@ -73,6 +75,7 @@ __all__ = [
     "CAMERA_PRESETS",
     "COLOR_PRESETS",
     "EASING_PRESETS",
+    "LOCOMOTION_CYCLES",
     "POSE_PRESETS",
     "PROPORTION_PRESETS",
     "AssemblyResult",
@@ -117,6 +120,8 @@ __all__ = [
     "assemble_sequence",
     "assert_finite_audio",
     "breathing_zoom",
+    "build_ground_check_overlay",
+    "build_locomotion_keyframes",
     "build_pose_qa_strip",
     "clean_sprite_alpha",
     "compute_pose_distance",

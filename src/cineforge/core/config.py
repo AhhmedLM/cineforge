@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
 from typing import Any
@@ -174,11 +175,16 @@ def parse_pose_scene(data: dict[str, Any]) -> PoseSceneConfig:
         raise ValidationError("Pose manifest must specify at least one character in 'characters'")
     characters: list[PoseCharacterSpec] = []
     for idx, c in enumerate(chars_raw):
-        lock_raw = c.get("lock_feet_to_ground", True)
-        if isinstance(lock_raw, str):
-            lock_val: bool | str = lock_raw.strip().lower()
+        cycle_raw = c.get("cycle")
+        if "lock_feet_to_ground" in c:
+            lock_raw = c["lock_feet_to_ground"]
+            lock_val: bool | str = lock_raw.strip().lower() if isinstance(lock_raw, str) else bool(lock_raw)
+        elif cycle_raw:
+            from ..pose3d.cycles import get_cycle_lock_mode
+
+            lock_val = get_cycle_lock_mode(cycle_raw) or "clamp"
         else:
-            lock_val = bool(lock_raw)
+            lock_val = True
         characters.append(
             PoseCharacterSpec(
                 name=str(c.get("name", f"character_{idx + 1}")),
@@ -190,6 +196,7 @@ def parse_pose_scene(data: dict[str, Any]) -> PoseSceneConfig:
                 joint_rotations=dict(c.get("joint_rotations", {}) or {}),
                 ik_targets=dict(c.get("ik_targets", {}) or {}),
                 lock_feet_to_ground=lock_val,
+                cycle=copy.deepcopy(cycle_raw) if isinstance(cycle_raw, dict) else cycle_raw,
                 keyframes=dict(c.get("keyframes", {}) or {}),
                 contacts=list(c.get("contacts", []) or []),
             )

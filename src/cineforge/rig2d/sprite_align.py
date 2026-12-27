@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +12,7 @@ import cv2
 import numpy as np
 
 from ..core.config import dump_manifest, load_manifest
-from ..core.image_io import _alpha_bbox, load_rgba, save_image, transform_rgba
+from ..core.image_io import _alpha_bbox, load_bgr, load_rgba, save_image, transform_rgba
 from ..core.types import AssetError, ValidationError
 from .mesh_deform import deform_rgba_mls
 
@@ -27,6 +27,8 @@ class SpriteAlignResult:
     aligned_count: int
     uniform_scales: dict[str, float]
     warnings: list[str]
+    ground_check_overlay_path: str | None = None
+    max_grounded_drift_px: dict[str, float] = field(default_factory=dict)
 
 
 def clean_sprite_alpha(
@@ -254,6 +256,70 @@ def build_pose_qa_strip(
     return save_image(out_path, strip)
 
 
+def build_ground_check_overlay(
+    bg_bgr: np.ndarray,
+    aligned_entries: list[tuple[str, np.ndarray, float, float, bool]],
+    ground_y: float,
+    out_path: str | Path,
+) -> Path:
+    """
+    Composite aligned poses directly over `bg_clean.png` with a bright magenta `ground_y` line
+    and per-pose foot-contact badges so floating or sunk feet are caught visually BEFORE rendering.
+    """
+    canvas = bg_bgr.copy()
+    h, w = canvas.shape[:2]
+    n = max(1, len(aligned_entries))
+    gy_int = int(round(np.clip(ground_y, 0, h - 1)))
+
+    # Spread poses across canvas horizontally while preserving their EXACT aligned vertical Y!
+    slot_w = float(w) / float(n)
+    for idx, (pid, rgba, head_cx, foot_y, is_grounded) in enumerate(aligned_entries):
+        target_cx = (idx + 0.5) * slot_w
+        dx = int(round(target_cx - head_cx))
+        shifted = transform_rgba(rgba, (w * 0.5, h * 0.5), tx=float(dx), ty=0.0) if abs(dx) > 0 else rgba
+        a = shifted[:, :, 3:4].astype(np.float32) / 255.0
+        canvas = np.clip(
+            shifted[:, :, :3].astype(np.float32) * a + canvas.astype(np.float32) * (1.0 - a),
+            0,
+            255,
+        ).astype(np.uint8)
+
+        cx_i = int(round(np.clip(target_cx, 8, w - 8)))
+        fy_i = int(round(np.clip(foot_y, 8, h - 8)))
+        drift = abs(float(foot_y) - float(ground_y))
+        if not is_grounded:
+            badge_col = (240, 210, 40)  # Cyan/yellow = airborne
+            status_txt = f"AIR ({foot_y - ground_y:+.0f}px)"
+        elif drift <= 3.5:
+            badge_col = (80, 230, 100)  # Green = grounded lock OK
+            status_txt = f"OK ({foot_y - ground_y:+.1f}px)"
+        else:
+            badge_col = (40, 50, 245)  # Red = FLOATING / SUNK ALERT!
+            status_txt = f"FLOAT ({foot_y - ground_y:+.1f}px)"
+
+        cv2.circle(canvas, (cx_i, fy_i), 7, badge_col, -1, cv2.LINE_AA)
+        cv2.line(canvas, (cx_i - 18, fy_i), (cx_i + 18, fy_i), badge_col, 2, cv2.LINE_AA)
+        lbl_y = max(24, min(h - 34, gy_int + 24 if gy_int < h - 50 else gy_int - 28))
+        cv2.rectangle(canvas, (max(4, cx_i - 72), lbl_y - 16), (min(w - 4, cx_i + 72), lbl_y + 18), (16, 18, 22), -1)
+        cv2.putText(canvas, pid[-12:], (max(8, cx_i - 66), lbl_y - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (235, 240, 245), 1, cv2.LINE_AA)
+        cv2.putText(canvas, status_txt, (max(8, cx_i - 66), lbl_y + 13), cv2.FONT_HERSHEY_SIMPLEX, 0.38, badge_col, 1, cv2.LINE_AA)
+
+    # Full-width magenta ground_y line & legend banner
+    cv2.line(canvas, (0, gy_int), (w - 1, gy_int), (230, 60, 240), 2, cv2.LINE_AA)
+    cv2.rectangle(canvas, (10, 10), (490, 38), (16, 18, 22), -1)
+    cv2.putText(
+        canvas,
+        f"GROUND CHECK | target ground_y={ground_y:.1f}px | GREEN=OK CYAN=AIR RED=FLOAT",
+        (18, 29),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.46,
+        (240, 240, 245),
+        1,
+        cv2.LINE_AA,
+    )
+    return save_image(out_path, canvas)
+
+
 def align_sprites_to_pose_map(
     pose_map_path: str | Path,
     generated_dir: str | Path,
@@ -261,6 +327,8 @@ def align_sprites_to_pose_map(
     uniform_scale: bool = True,
     ref_height_px: float | None = None,
     clean_alpha: bool = True,
+    ground_y: float | None = None,
+    bg_image: str | Path | None = None,
 ) -> SpriteAlignResult:
     """
     Post-generation sprite registration (`cineforge sprite-align`):
@@ -269,8 +337,11 @@ def align_sprites_to_pose_map(
       3. Applies a single Uniform Scale Factor (`scale = ref_h / max_raw_h`) per character so
          crouched/passing poses never inflate relative to stretched poses (or matches each pose's
          exact `pose3d` projected height when `uniform_scale=False`).
-      4. Places every pose accurately onto the target canvas aligned by `head_cx` and `foot_y`,
-         re-calibrates `contact_sockets`, writes `pose_map_aligned.json` and `pose_strip_qa.png`.
+      4. Optionally re-anchors every grounded pose + frame timeline directly to pixel-measured
+         `ground_y` from `bg_clean.png` (preserving airborne jump altitudes above `ground_y`!).
+      5. Places every pose onto target canvas aligned by `head_cx` and `foot_y`, writes
+         `pose_map_aligned.json`, `pose_strip_qa.png`, and (if `bg_image` given)
+         `ground_check_overlay.png`.
     """
     pm_path = Path(pose_map_path)
     gen_root = Path(generated_dir)
@@ -281,13 +352,62 @@ def align_sprites_to_pose_map(
     canvas_w, canvas_h = int(pm["resolution"][0]), int(pm["resolution"][1])
     warnings: list[str] = []
     uniform_scales: dict[str, float] = {}
+    max_grounded_drift: dict[str, float] = {}
     qa_entries: list[tuple[str, np.ndarray, float, float]] = []
+    overlay_entries: list[tuple[str, np.ndarray, float, float, bool]] = []
+    overlay_ground_y: float | None = float(ground_y) if ground_y is not None else None
     aligned_count = 0
 
     for cname, cdata in (pm.get("characters") or {}).items():
         unique_poses: dict[str, Any] = cdata.get("unique_poses") or {}
         if not unique_poses:
             continue
+
+        # 0. Compute baseline grounded foot_y from pose3d and apply optional target ground_y shift
+        frames_list: list[dict[str, Any]] = cdata.get("frames") or []
+        grounded_pose_fys = [
+            float(p.get("foot_y", canvas_h * 0.88))
+            for p in unique_poses.values()
+            if isinstance(p.get("feet_contact"), dict)
+            and (p["feet_contact"].get("left") or p["feet_contact"].get("right"))
+        ]
+        all_pose_fys = [float(p.get("foot_y", canvas_h * 0.88)) for p in unique_poses.values()]
+        baseline_fy = max(grounded_pose_fys) if grounded_pose_fys else max(all_pose_fys)
+
+        if ground_y is not None:
+            shift_y = float(ground_y) - baseline_fy
+            cdata["target_ground_y"] = round(float(ground_y), 2)
+            for pinfo in unique_poses.values():
+                if "foot_y" in pinfo:
+                    pinfo["foot_y"] = round(float(pinfo["foot_y"]) + shift_y, 2)
+                if "head_cy" in pinfo:
+                    pinfo["head_cy"] = round(float(pinfo["head_cy"]) + shift_y, 2)
+                if "root_y" in pinfo:
+                    pinfo["root_y"] = round(float(pinfo["root_y"]) + shift_y, 2)
+                if isinstance(pinfo.get("waist_pivot"), list) and len(pinfo["waist_pivot"]) == 2:
+                    pinfo["waist_pivot"][1] = round(float(pinfo["waist_pivot"][1]) + shift_y, 2)
+                for sock in pinfo.get("contact_sockets") or []:
+                    for sk in ("source_xy", "target_xy"):
+                        if isinstance(sock.get(sk), list) and len(sock[sk]) == 2:
+                            sock[sk][1] = round(float(sock[sk][1]) + shift_y, 2)
+            for fr in frames_list:
+                if "foot_y" in fr:
+                    fr["foot_y"] = round(float(fr["foot_y"]) + shift_y, 2)
+                if "head_cy" in fr:
+                    fr["head_cy"] = round(float(fr["head_cy"]) + shift_y, 2)
+                if "root_y" in fr:
+                    fr["root_y"] = round(float(fr["root_y"]) + shift_y, 2)
+                if isinstance(fr.get("waist_pivot"), list) and len(fr["waist_pivot"]) == 2:
+                    fr["waist_pivot"][1] = round(float(fr["waist_pivot"][1]) + shift_y, 2)
+                for sock in fr.get("contact_sockets") or []:
+                    for sk in ("source_xy", "target_xy"):
+                        if isinstance(sock.get(sk), list) and len(sock[sk]) == 2:
+                            sock[sk][1] = round(float(sock[sk][1]) + shift_y, 2)
+            effective_ground_y = float(ground_y)
+        else:
+            effective_ground_y = baseline_fy
+            if overlay_ground_y is None:
+                overlay_ground_y = effective_ground_y
 
         # 1. Load & measure all raw generated sprites for this character
         loaded: dict[str, tuple[np.ndarray, dict[str, Any]]] = {}
@@ -327,6 +447,7 @@ def align_sprites_to_pose_map(
 
         char_out_dir = out_root / cname
         char_out_dir.mkdir(parents=True, exist_ok=True)
+        char_max_drift = 0.0
 
         # 3. Align & save each pose on exact (canvas_w, canvas_h) aligned to pose3d head_cx & foot_y
         for pid, (raw_rgba, meas) in loaded.items():
@@ -376,10 +497,33 @@ def align_sprites_to_pose_map(
             pinfo["applied_scale"] = round(sc, 4)
             pinfo["aligned_head_cx"] = new_meas["head_cx"]
             pinfo["aligned_foot_y"] = new_meas["foot_y"]
+
+            fc = pinfo.get("feet_contact") or {}
+            is_grounded = bool(fc.get("left") or fc.get("right")) if isinstance(fc, dict) and fc else True
+            if is_grounded:
+                drift = abs(float(new_meas["foot_y"]) - target_foot_y)
+                char_max_drift = max(char_max_drift, drift)
+                if drift > 3.5:
+                    warnings.append(
+                        f"Pose '{pid}' grounded foot drifted {drift:.1f}px from target foot_y={target_foot_y:.1f} "
+                        "(check clipping at bottom edge or stray alpha below shoes)."
+                    )
+
             qa_entries.append((pid, canvas, float(new_meas["head_cx"]), float(new_meas["foot_y"])))
+            overlay_entries.append((pid, canvas, float(new_meas["head_cx"]), float(new_meas["foot_y"]), is_grounded))
             aligned_count += 1
 
+        max_grounded_drift[cname] = round(char_max_drift, 2)
+        cdata["max_grounded_drift_px"] = max_grounded_drift[cname]
+
     strip_path = build_pose_qa_strip(qa_entries, out_root / "pose_strip_qa.png")
+    overlay_path_str: str | None = None
+    if bg_image is not None and overlay_entries:
+        bg_bgr = load_bgr(bg_image, expected_size=(canvas_w, canvas_h))
+        gy_draw = overlay_ground_y if overlay_ground_y is not None else float(canvas_h * 0.88)
+        overlay_path_str = str(
+            build_ground_check_overlay(bg_bgr, overlay_entries, gy_draw, out_root / "ground_check_overlay.png")
+        )
     aligned_pm_path = dump_manifest(out_root / "pose_map_aligned.json", pm)
 
     if aligned_count == 0:
@@ -392,4 +536,6 @@ def align_sprites_to_pose_map(
         aligned_count=aligned_count,
         uniform_scales=uniform_scales,
         warnings=warnings,
+        ground_check_overlay_path=overlay_path_str,
+        max_grounded_drift_px=max_grounded_drift,
     )

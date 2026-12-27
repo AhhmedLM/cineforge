@@ -88,13 +88,43 @@ def evaluate_camera_at(config: PoseSceneConfig, t: float) -> Camera3DConfig:
     return cam_cfg
 
 
-def evaluate_character_spec_at(spec: PoseCharacterSpec, t: float) -> PoseCharacterSpec:
-    """Evaluate all character position, root rotation, joint SLERP, and IK target keyframes at time t."""
-    if not spec.keyframes:
+def _resolved_character_keyframes(
+    spec: PoseCharacterSpec,
+    duration: float,
+) -> dict[str, list[dict[str, Any]]]:
+    """Merge built-in locomotion `cycle` keyframes (if set) with explicit user `keyframes` overrides."""
+    if not spec.cycle:
+        return spec.keyframes
+    from .cycles import build_locomotion_keyframes
+
+    eff_dur = float(duration) if duration > 0.0 else 1.0
+    merged = build_locomotion_keyframes(
+        spec.cycle,
+        duration=eff_dur,
+        base_position=spec.position,
+        base_rotation_deg=spec.rotation_deg,
+        height_m=spec.height_m,
+    )
+    if spec.keyframes:
+        # If user provides explicit position, drop auto root_x/y/z overrides
+        if "position" in spec.keyframes:
+            for rk in ("root_x", "root_y", "root_z"):
+                merged.pop(rk, None)
+        merged.update(spec.keyframes)
+    return merged
+
+
+def evaluate_character_spec_at(
+    spec: PoseCharacterSpec,
+    t: float,
+    duration: float = 0.0,
+) -> PoseCharacterSpec:
+    """Evaluate all character position, root rotation, cycle, joint SLERP, and IK target keyframes at time t."""
+    kf = _resolved_character_keyframes(spec, duration=duration)
+    if not kf:
         return copy.deepcopy(spec)
 
     out = copy.deepcopy(spec)
-    kf = spec.keyframes
 
     # Root world position (supports `position` vec3 OR scalar `root_x`/`root_y`/`root_z`)
     if "position" in kf and kf["position"]:
@@ -143,7 +173,7 @@ def evaluate_pose_scene_at(
     """Evaluate camera and all articulated 3D skeletons at timestamp t."""
     cam_cfg = evaluate_camera_at(config, t)
     cam = Camera3D(cam_cfg)
-    eval_specs = [evaluate_character_spec_at(c, t) for c in config.characters]
+    eval_specs = [evaluate_character_spec_at(c, t, duration=config.duration) for c in config.characters]
     posed_chars: list[PosedCharacter] = []
     for cspec in eval_specs:
         skel = HumanoidSkeleton(height_m=cspec.height_m, proportions=cspec.proportions)

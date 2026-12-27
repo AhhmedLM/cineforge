@@ -89,6 +89,7 @@ class PoseCharacterSpec:
     joint_rotations: dict[str, list[float]] = field(default_factory=dict)
     ik_targets: dict[str, dict[str, Any]] = field(default_factory=dict)
     lock_feet_to_ground: bool | str = True  # True/'pin' | 'clamp' | False/'off'
+    cycle: str | dict[str, Any] | None = None  # walk | jog | run | sprint | sneak (or config dict)
     keyframes: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     contacts: list[dict[str, Any]] = field(default_factory=list)
 

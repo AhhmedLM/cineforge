@@ -141,8 +141,10 @@ def compute_pose_distance(
 
 
 def _foot_contact_signature(char: PosedCharacter, tol_m: float = 0.065) -> tuple[bool, bool]:
-    """Detect whether left/right feet are contacting the floor plane y ~= spec.position[1]."""
-    gy = float(char.spec.position[1]) + 0.042 * char.height_scale
+    """Detect whether left/right feet are contacting the floor plane (y=0 for clamp, else spec.position[1])."""
+    lock_mode = str(char.spec.lock_feet_to_ground).strip().lower() if isinstance(char.spec.lock_feet_to_ground, str) else ""
+    floor_y = 0.0 if lock_mode == "clamp" else float(char.spec.position[1])
+    gy = floor_y + 0.042 * char.height_scale
     l_min = min(float(char.joints_world["l_foot"][1]), float(char.joints_world["l_ankle"][1]))
     r_min = min(float(char.joints_world["r_foot"][1]), float(char.joints_world["r_ankle"][1]))
     return (l_min <= gy + tol_m, r_min <= gy + tol_m)

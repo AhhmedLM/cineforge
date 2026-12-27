@@ -12,14 +12,15 @@ CineForge has **no GUI by design**. It is built from the ground up for **AI codi
 
 ## Key Capabilities
 
-1. **3D Skeleton Studio, Animated Timelines & Rig-Driven Pose Deduplication (`cineforge.pose3d`)**
+1. **3D Skeleton Studio, Built-In 8-Phase Locomotion Cycles & Rig-Driven Pose Deduplication (`cineforge.pose3d`)**
    - Articulated 29-node 3D humanoid skeleton (with friendly aliases like `root`/`spine`), FK presets, gimbal-safe quaternion **SLERP** joint timelines, 2-bone analytical IK + FABRIK, and `pin` / `clamp` / `off` foot ground-locking (preserving airborne jumps).
+   - **Anatomically Grounded 8-Phase Bipedal Cycles (`cycle: walk | jog | run | sprint | sneak`)** — generates full Left + Right 8-phase strides with exact foot-locked world travel speed (`speed_mps == stride_m * cycle_hz`) or `travel: in_place` tracking mode, overridable per-joint via `keyframes:`.
    - **Light Direction Blockout (`light_blockout`)** — single scene-wide world-space key light that automatically transforms into exact camera-space `shot_lights`, projected shadow vectors, rim-light side, visual compass overlay (`light_blockout.png`), and deterministic Nano Banana 3 prompt directives across every camera angle.
    - **Fast 3D Animatics (`cineforge animatic`)** — render 3D blockout timing previews with mixed Foley/audio in seconds before generating final art.
    - **Rig-Driven Pose Deduplication (`cineforge pose-dedup`)** — samples 3D timelines On Twos (`12fps`), locks **Contact Frames** and **Key Motion Extremes**, clusters unique poses by normalized 3D + viewing-angle `pose_distance`, and exports `unique_poses/`, `prompts.json` (Native RGBA), and `pose_map.json`.
 
-2. **Native RGBA Sprite Alignment, 2D Hierarchical Rigs & Contact Sockets (`cineforge.rig2d`)**
-   - **Post-Generation Registration (`cineforge sprite-align`)** — cleans Native RGBA PNGs (no green-screen chroma key), locks horizontal alignment to `head_cx` (top 22% / `pose3d`), applies a **Uniform Scale Factor** across poses, exports `pose_map_aligned.json`, and renders side-by-side **`pose_strip_qa.png`**.
+2. **Native RGBA Sprite Alignment, Pixel-Locked Grounding, 2D Hierarchical Rigs & Contact Sockets (`cineforge.rig2d`)**
+   - **Post-Generation Registration (`cineforge sprite-align --ground-y <Y> --bg <bg_clean.png>`)** — cleans Native RGBA PNGs (no green-screen chroma key), locks horizontal alignment to `head_cx` (top 22% / `pose3d`), applies a **Uniform Scale Factor** across poses, re-anchors grounded feet directly to the measured floor pixel `ground_y` (while preserving airborne jump lifts), exports `pose_map_aligned.json`, **`pose_strip_qa.png`**, and **`ground_check_overlay.png`** (with GREEN/CYAN/RED foot-contact badges).
    - **Automatic Physical Contact Sockets (`contact_socket`)** — snaps interacting joints (e.g. hand-to-shoulder) via `x_only`, `rigid_2d`, or pinned Thin-Plate Spline **`tps_micro_reach`** (`deform_rgba_mls`) with zero foot lift.
    - Multi-level `HierarchicalCharacterRig` (`waist → torso → collar → head`, segmented arms with joint-cap healing), ECC facial alignment (`< 0.2px`), 4/6-viseme lip-sync, and hybrid micro-life sway on held `pose_map` frames.
 
@@ -29,11 +30,12 @@ CineForge has **no GUI by design**. It is built from the ground up for **AI codi
    - **Unified Light Sweep Portals (`sweep_anchor`)** linking floor lighting and volumetric shafts continuously to moving `HingedPlane` edges with zero mid-transition splits.
    - **Upgraded Projected Silhouette Shadows** — tracks moving layer offsets, stays anchored to `ground_y` during jumps, supports backlit forward projection, and tints shadows with ambient light color; plus optional per-pixel `depth_composite`.
 
-4. **Custom Cinematic Library, Foley Audio, `color_lock` & Automated QA (`cineforge.cinema`, `cineforge.audio`, `cineforge.qa`)**
+4. **Custom Cinematic Library, Foley Audio, `color_lock`, Strict Anti-Slacking Validator & Automated QA (`cineforge.cinema`, `cineforge.audio`, `cineforge.qa`)**
    - **Motion Physics**: 10 named easing presets (`linear`, `smoothstep`, `smootherstep`, `ease_in`, `ease_out`, `ease_in_out`, `cinematic_push`, `anticipate`, `overshoot`, `hold`), custom 4-float cubic Bézier `[p1x, p1y, p2x, p2y]`, `KeyframeTrack`, `VectorKeyframeTrack`, `SpringDamper`, and `SecondaryMotionLag`.
    - **Color Science & Cross-Angle `color_lock`**: Filmic **ACES** / **AgX** tone mapping, `.cube` 3D LUTs, CIE-Lab **`match_color_lab`** (`color_match_ref`), sequence-wide `color_lock` / `shot_grade`, halation, and organic film grain.
    - **Audio Mastering & Foley**: Unified `foley_events` (`at`, `sample`, `gain_db`, `pan`, pitch/gain jitter), optional stereo panning, gentle `soft_knee_compressor`, strict **`NaN`/`Inf` guard**, and **2-pass linear `-16 LUFS` loudnorm** preserving dramatic hits.
-   - **Preflight & Visual/Audio QA**: `cineforge validate`, `cineforge schema`, 4/12-frame `contact_sheet.png`, waveform dynamics/clipping/jump checks, light-direction continuity verification, and cross-cut CIE-Lab color continuity checks.
+   - **Strict Preflight & Visual/Audio QA**: `cineforge validate --strict` (blocks static-cutout sliding, under-budgeted pose counts, parallax ground detachment, grounded drift, and monotonous uniform-duration sequences), `cineforge schema`, 4/12-frame `contact_sheet.png`, motion-diff / freeze detection, waveform dynamics checks, light-direction continuity, and cross-cut CIE-Lab color continuity.
+   - **Strict AI Production Skill & Playbooks**: [`skills/cineforge/SKILL.md`](skills/cineforge/SKILL.md), [`skills/cineforge/references/`](skills/cineforge/references/), [`GEMINI.md`](GEMINI.md), and [`AGENTS.md`](AGENTS.md).
 
 ---
 
@@ -162,11 +164,12 @@ lens = LensConfig(vignette_strength=0.14, handheld_amp_px=2.0)
 
 **CineForge v8.0** هو محرك سينمائي مفتوح المصدر **بدون واجهة (Headless)** مصمم خصيصاً ليقوده وكلاء الذكاء الاصطناعي عبر أوامر CLI وملفات YAML/JSON ومكتبة بايثون، لتحويل الصور الثابتة والوضعيات الشفافة (Native RGBA) إلى أفلام بدقة `1080p@24fps` بدون الاعتماد على نماذج توليد الفيديو.
 
-أبرز ميزات الإصدار v8.0:
-- **استوديو الهيكل الزمني ودمج الوضعيات (`pose3d` + `pose-dedup` + `animatic`)**: تحريك الهيكل ثلاثي الأبعاد عبر منحنيات Bézier وSLERP، معاينة بروفة سريعة بالصوت قبل توليد الصور، وعزل الوضعيات الفريدة مع حماية التلامس (`Contact Lock`) وقفل الذروات (`Key Extremes`) وإنتاج `pose_map.json`.
+أبرز ميزات المحرك والمهارة الصارمة:
+- **استوديو الهيكل الزمني ودورات الحركة الإجرائية (`pose3d` + `cycle` + `pose-dedup` + `animatic`)**: دورات مشي وركض وجري سريع وتسلل مدمجة من **8 مراحل كاملة (يمين + يسار)** بقفل سرعة خطوة فيزيائي يمنع الانزلاق، معاينة بروفة سريعة بالصوت قبل توليد الصور، وعزل الوضعيات الفريدة مع حماية التلامس (`Contact Lock`) وقفل الذروات (`Key Extremes`) وإنتاج `pose_map.json`.
+- **تثبيت الأقدام على الأرضية ومنع الطفو (`sprite-align --ground-y --bg` + `ground_check_overlay.png`)**: محاذاة تلقائية للشخصيات الشفافة (Native RGBA) مباشرة على خط الأرضية المقاس بالبكسل مع الحفاظ على القفزات الهوائية، وإصدار صورة معاينة تلامس على الخلفية للتحقق البصري قبل الرندر.
 - **توحيد الإضاءة والاتساق عبر الزوايا (`light_blockout` + `color_lock` + `contact_socket`)**: اتجاه ضوء عالمي واحد يولّد تلقائياً إضاءة الكاميرا وظلال السيلويت المسقطة وتوجيهات البرومبت لكل زاوية، قفل ألوان ومطابقة CIE-Lab عبر القطع السينمائي، والتصاق فيزيائي تلقائي للأيدي والأغراض (`tps_micro_reach` / `x_only`).
 - **العمارة والحركة (`HingedPlane` + `light_sweep_anchor` + Motion Blur)**: تحريك الأبواب والنوافذ ثلاثياً مع سُمك الحافة وخامتها وتحديث الـ Normals، مسح ضوئي متصل ببوابة موحّدة، وضبابية حركة اتجاهية بالسرعة الفعلية.
-- **الصوت والماسترنج وفحص الجودة (`audio` + `qa` + `validate`)**: مسارات Foley زمنية، ضاغط Soft-Knee، حارس `NaN/Inf` صارم، ماسترنج `-16 LUFS` بمرورين خطيين للحفاظ على هيبة الضربات، وفحص استباقي للملفات قبل الرندر (`cineforge validate`).
+- **الصوت والماسترنج وبوابة الصرامة ضد التخاذل (`audio` + `qa` + `validate --strict`)**: مسارات Foley زمنية، ضاغط Soft-Knee، ماسترنج `-16 LUFS` بمرورين خطيين، وفحص صارم (`cineforge validate --strict`) يرفض الانزلاق الثابت، قلة الوضعيات، انفصال الـ Parallax عن الأرض، واللقطات المكررة ذات المدة المتطابقة، مع مهارة صارمة وأدلة تشغيل جاهزة للوكلاء (`skills/cineforge/SKILL.md` و`GEMINI.md` و`AGENTS.md`).
 
 ---
 

@@ -88,6 +88,31 @@ class _PoseMapCharacterPlayer:
         self._bob_spring = SpringDamper(value=0.0, velocity=0.0, stiffness=52.0, damping=10.5)
         self._prev_xy: tuple[float, float] | None = None
 
+        # Compute baseline grounded foot_y from grounded frames so spec.ground_y truly anchors feet to bg_clean!
+        grounded_fys = [
+            float(f["foot_y"])
+            for f in self.frames
+            if "foot_y" in f
+            and isinstance(f.get("feet_contact"), dict)
+            and (f["feet_contact"].get("left") or f["feet_contact"].get("right"))
+        ]
+        all_fys = [float(f["foot_y"]) for f in self.frames if "foot_y" in f]
+        if not all_fys:
+            all_fys = [float(p.get("foot_y", self.h * 0.88)) for p in self.unique_meta.values()]
+        if grounded_fys:
+            self._baseline_foot_y = float(np.percentile(grounded_fys, 90.0))
+        elif all_fys:
+            self._baseline_foot_y = float(max(all_fys))
+        else:
+            self._baseline_foot_y = float(self.h * 0.88)
+
+        if spec.ground_y is not None:
+            self._target_ground_y = float(spec.ground_y)
+        elif cdata.get("target_ground_y") is not None:
+            self._target_ground_y = float(cdata["target_ground_y"])
+        else:
+            self._target_ground_y = self._baseline_foot_y
+
         search_roots: list[Path] = []
         if spec.poses_dir:
             search_roots.append(Path(spec.poses_dir))
@@ -130,6 +155,8 @@ class _PoseMapCharacterPlayer:
         t: float,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float | None, tuple[float, float]]:
         """Return (rgba, depth_map, normal_map, ground_y, velocity_px_per_frame)."""
+        import cv2
+
         finfo = self.frames[min(fi, len(self.frames) - 1)] if self.frames else {}
         pid = str(finfo.get("pose_id", self._default_pid))
         if pid not in self.poses:
@@ -137,35 +164,57 @@ class _PoseMapCharacterPlayer:
         base_rgba, base_d, base_n = self.poses[pid]
         pinfo = self.unique_meta.get(pid, {})
 
-        # Compute delta shift from canonical pose anchor to current frame's smoothly animated anchor
+        # Compute exact delta from canonical pose anchor to current frame's ground-anchored target!
         ref_cx = float(pinfo.get("aligned_head_cx", pinfo.get("head_cx", self.w * 0.5)))
         ref_fy = float(pinfo.get("aligned_foot_y", pinfo.get("foot_y", self.h * 0.88)))
         cur_cx = float(finfo.get("head_cx", ref_cx))
         cur_fy = float(finfo.get("foot_y", ref_fy))
 
-        dx = cur_cx - ref_cx
-        raw_dy = cur_fy - ref_fy
-        # Optional height-proportional spring bob_y (e.g. for running cadence)
+        # Relative lift above baseline floor (<= 0 when airborne, ~0 when grounded)
+        raw_air_offset = cur_fy - self._baseline_foot_y
         bob_scale = float(self.spec.motion.get("bob_scale", 1.0))
-        dy = self._bob_spring.step(raw_dy * bob_scale, 1.0 / float(self.fps))
+        if self.spec.motion.get("bob_spring", False):
+            # Smooth continuous world lift (NOT pose-relative delta!) to prevent swap discontinuities
+            air_offset = self._bob_spring.step(raw_air_offset * bob_scale, 1.0 / float(self.fps))
+        else:
+            air_offset = raw_air_offset * bob_scale
 
+        # Ground-contact safety clamp: lock grounded stance feet cleanly to target_ground_y (zero hover/sink!)
+        # Preserves large Z-depth perspective walks (>12px) and full airborne jumps (feet_contact both False).
+        fc = finfo.get("feet_contact") or {}
+        if isinstance(fc, dict) and (fc.get("left") or fc.get("right")) and self.spec.motion.get("strict_ground_clamp", True):
+            if air_offset > 0.0 or abs(air_offset) <= 12.0:
+                air_offset = 0.0
+
+        target_fy = self._target_ground_y + air_offset
+        dx = cur_cx - ref_cx + float(self.spec.motion.get("offset_x", 0.0))
+        dy = target_fy - ref_fy
+
+        d_map, n_map = base_d, base_n
         if abs(dx) > 0.25 or abs(dy) > 0.25:
             rgba = transform_rgba(base_rgba, (self.w * 0.5, self.h * 0.5), tx=dx, ty=dy)
+            if abs(dx) > 1.0 or abs(dy) > 1.0:
+                m_off = np.array([[1.0, 0.0, dx], [0.0, 1.0, dy]], dtype=np.float32)
+                d_map = cv2.warpAffine(base_d, m_off, (self.w, self.h), borderValue=0.0)
+                n_map = cv2.warpAffine(base_n, m_off, (self.w, self.h), borderValue=(0.0, 0.0, 1.0))
         else:
             rgba = base_rgba.copy()
 
         # Automatic physical Contact Socket alignment (e.g. hand gripping rival shoulder)
         sockets = finfo.get("contact_sockets") or []
+        ground_shift_y = self._target_ground_y - self._baseline_foot_y
         if sockets and self.spec.contact_socket_mode.lower() not in {"off", "none"}:
             sock = sockets[0]
             if "source_xy" in sock and "target_xy" in sock:
+                wp = finfo.get("waist_pivot")
+                waist_xy = (float(wp[0]), float(wp[1]) + ground_shift_y) if wp is not None else None
                 rgba = apply_contact_socket(
                     rgba,
-                    source_xy=(float(sock["source_xy"][0]), float(sock["source_xy"][1])),
-                    target_xy=(float(sock["target_xy"][0]), float(sock["target_xy"][1])),
+                    source_xy=(float(sock["source_xy"][0]), float(sock["source_xy"][1]) + ground_shift_y),
+                    target_xy=(float(sock["target_xy"][0]), float(sock["target_xy"][1]) + ground_shift_y),
                     mode=self.spec.contact_socket_mode,
-                    foot_y=cur_fy,
-                    waist_pivot=tuple(finfo["waist_pivot"]) if "waist_pivot" in finfo else None,
+                    foot_y=target_fy,
+                    waist_pivot=waist_xy,
                 )
 
         # Hybrid micro-life sway on held frames when mesh_deform is enabled
@@ -173,17 +222,16 @@ class _PoseMapCharacterPlayer:
             sway_amp = float(self.spec.mesh_deform.get("sway_px", 3.0))
             sway_hz = float(self.spec.mesh_deform.get("sway_hz", 0.38))
             sway = sway_amp * math.sin(2.0 * math.pi * sway_hz * t)
-            rgba = apply_sway_deform(rgba, sway_x_px=sway, anchor_y=cur_fy)
+            rgba = apply_sway_deform(rgba, sway_x_px=sway, anchor_y=target_fy)
 
         # Track per-frame velocity for optional directional motion blur
         if self._prev_xy is None:
             vel = (0.0, 0.0)
         else:
-            vel = (cur_cx - self._prev_xy[0], cur_fy - self._prev_xy[1])
-        self._prev_xy = (cur_cx, cur_fy)
+            vel = (cur_cx - self._prev_xy[0], target_fy - self._prev_xy[1])
+        self._prev_xy = (cur_cx, target_fy)
 
-        ground_y = self.spec.ground_y if self.spec.ground_y is not None else cur_fy
-        return rgba, base_d, base_n, ground_y, vel
+        return rgba, d_map, n_map, self._target_ground_y, vel
 
 
 def _eval_cam_param(

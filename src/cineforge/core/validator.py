@@ -227,6 +227,19 @@ def validate_manifest(
         if isinstance(cm.get("keyframes"), dict):
             _check_keyframe_dict(cm["keyframes"], cfg.duration, "camera_motion", errors, warnings)
 
+        cam_parallax = float(cm.get("parallax", 0.35)) if cm else 0.0
+        cam_c0 = cm.get("c0", (0.50, 0.50))
+        cam_c1 = cm.get("c1", (0.50, 0.50))
+        cam_moves = bool(
+            cm
+            and (
+                abs(float(cm.get("z1", 1.0)) - float(cm.get("z0", 1.0))) > 0.005
+                or abs(float(cam_c1[0]) - float(cam_c0[0])) > 0.002
+                or abs(float(cam_c1[1]) - float(cam_c0[1])) > 0.002
+                or bool(cm.get("keyframes"))
+            )
+        )
+
         # Characters
         for i, c_raw in enumerate(data.get("characters") or []):
             _check_unknown_keys(c_raw, _CHAR_KEYS, f"characters[{i}]", warnings)
@@ -235,6 +248,54 @@ def validate_manifest(
                 _check_rgba_asset(c.char_rgba, f"characters[{i}] ({c.name})", errors, warnings)
             if check_assets and c.pose_map and not Path(c.pose_map).exists():
                 errors.append(f"characters[{i}].pose_map: file not found '{c.pose_map}'")
+            elif check_assets and c.pose_map and Path(c.pose_map).exists():
+                try:
+                    pm_data = load_manifest(c.pose_map)
+                    pm_chars = pm_data.get("characters") or {}
+                    cdata = pm_chars.get(c.name) or (next(iter(pm_chars.values())) if pm_chars else None)
+                    if isinstance(cdata, dict):
+                        u_cnt = int(cdata.get("unique_pose_count", len(cdata.get("unique_poses") or {})))
+                        pm_frames = cdata.get("frames") or []
+                        xs = [float(f["root_x"]) for f in pm_frames if isinstance(f, dict) and "root_x" in f]
+                        span_x = (max(xs) - min(xs)) if len(xs) >= 2 else 0.0
+                        if span_x > 30.0:
+                            min_poses = 6 if cfg.duration >= 1.2 else 4
+                            if u_cnt < min_poses:
+                                warnings.append(
+                                    f"characters[{i}] ({c.name}): moving pose_map translates {span_x:.0f}px over "
+                                    f"{cfg.duration:.2f}s with only {u_cnt} unique pose(s) (minimum {min_poses}; "
+                                    "use 8+ for full L+R run/walk cycles and keep pose-dedup threshold <= 0.14)."
+                                )
+                        max_drift = float(cdata.get("max_grounded_drift_px", 0.0))
+                        if max_drift > 3.5:
+                            warnings.append(
+                                f"characters[{i}] ({c.name}): pose_map reports grounded foot drift of {max_drift:.1f}px "
+                                "(>3.5px) — feet may float or clip! Re-run sprite-align with --ground-y and inspect ground_check_overlay.png."
+                            )
+                except CineForgeError as exc:
+                    errors.append(f"characters[{i}].pose_map: failed to load '{c.pose_map}': {exc}")
+
+            if not c.pose_map and c.char_rgba:
+                # Guard against lazy static-cutout horizontal sliding
+                ckf = c.motion.get("keyframes") if isinstance(c.motion.get("keyframes"), dict) else {}
+                for tx_key in ("x", "tx", "root_x", "offset_x"):
+                    if isinstance(ckf.get(tx_key), list) and len(ckf[tx_key]) >= 2:
+                        vals = [float(k["v"]) for k in ckf[tx_key] if isinstance(k, dict) and "v" in k]
+                        if vals and (max(vals) - min(vals)) > 40.0:
+                            warnings.append(
+                                f"characters[{i}] ({c.name}): translating a static char_rgba cutout by "
+                                f"{max(vals) - min(vals):.0f}px without pose_map causes sliding/skating! "
+                                "Use Workflow B (pose_timeline + cycle/keyframes -> pose-dedup -> sprite-align)."
+                            )
+
+            if cam_moves and cam_parallax > 0.05 and c.ground_y is not None and abs(c.z_depth - cfg.bg_z_depth) > 0.05:
+                warnings.append(
+                    f"characters[{i}] ({c.name}): grounded character (ground_y={c.ground_y:.1f}) has "
+                    f"z_depth={c.z_depth} != bg_z_depth={cfg.bg_z_depth} while camera parallax={cam_parallax} is active — "
+                    "feet will detach from the ground plane and cast shadow! Set character z_depth equal to "
+                    f"bg_z_depth ({cfg.bg_z_depth}) or set camera_motion.parallax: 0.0."
+                )
+
             if isinstance(c.motion.get("keyframes"), dict):
                 _check_keyframe_dict(c.motion["keyframes"], cfg.duration, f"characters[{i}].motion", errors, warnings)
             if "beat_ease" in c.motion:
@@ -310,9 +371,26 @@ def validate_manifest(
 
         if pcfg.camera_keyframes:
             _check_keyframe_dict(pcfg.camera_keyframes, pcfg.duration or None, "camera_keyframes", errors, warnings)
+        root_channels = {"position", "root_x", "root_y", "root_z", "rotation_deg", "yaw_deg", "pitch_deg", "roll_deg"}
         for i, c in enumerate(pcfg.characters):
+            if c.cycle:
+                try:
+                    from ..pose3d.cycles import get_cycle_lock_mode
+
+                    get_cycle_lock_mode(c.cycle)
+                except CineForgeError as exc:
+                    errors.append(f"characters[{i}] ({c.name}).cycle: {exc}")
             if c.keyframes:
                 _check_keyframe_dict(c.keyframes, pcfg.duration or None, f"characters[{i}] ({c.name})", errors, warnings)
+            if pcfg.duration >= 1.0 and not c.cycle and c.keyframes:
+                has_root_move = any(k in c.keyframes for k in ("position", "root_x", "root_z"))
+                has_limb_anim = any(k not in root_channels for k in c.keyframes)
+                if has_root_move and not has_limb_anim:
+                    warnings.append(
+                        f"characters[{i}] ({c.name}): translates root position over {pcfg.duration:.2f}s with ZERO "
+                        "limb joint keyframes and no 'cycle:' — produces a frozen sliding mannequin! "
+                        "Add 'cycle: run|walk|sprint' or animate hip/knee/ankle/shoulder/elbow keyframes."
+                    )
 
     elif resolved_kind == "sequence":
         _check_unknown_keys(data, _SEQ_TOP_KEYS, "sequence", warnings)
@@ -323,14 +401,44 @@ def validate_manifest(
             errors.append(str(exc))
             return ValidationReport(kind=resolved_kind, status="fail", errors=errors, warnings=warnings, stats=stats)
 
+        shot_durs: list[float] = []
         for idx, sh in enumerate(scfg.shots):
             if check_assets:
-                if sh.get("video") and not Path(sh["video"]).exists():
-                    errors.append(f"shots[{idx}].video: file not found '{sh['video']}'")
+                if sh.get("video"):
+                    vp = Path(sh["video"])
+                    if not vp.exists():
+                        errors.append(f"shots[{idx}].video: file not found '{sh['video']}'")
+                    else:
+                        try:
+                            from ..audio.editor import probe_duration
+
+                            shot_durs.append(probe_duration(vp))
+                        except CineForgeError:
+                            pass
                 if sh.get("manifest"):
                     mp = resolve_path(sh["manifest"], base_dir)
                     if mp and not Path(mp).exists():
                         errors.append(f"shots[{idx}].manifest: file not found '{mp}'")
+                    elif mp and Path(mp).exists():
+                        try:
+                            sh_doc = load_manifest(mp)
+                            if "duration" in sh_doc:
+                                shot_durs.append(float(sh_doc["duration"]))
+                        except CineForgeError:
+                            pass
+
+        if len(shot_durs) >= 4 and (max(shot_durs) - min(shot_durs)) <= 0.15:
+            avg_d = sum(shot_durs) / float(len(shot_durs))
+            warnings.append(
+                f"All {len(shot_durs)} shots have nearly identical duration (~{avg_d:.2f}s) — "
+                "monotonous slideshow pacing detected! Vary shot durations intentionally by beat "
+                "(e.g., 1.0-1.8s impacts, 2.5-4.5s action choreography, 4.5-6.5s establishing/dialogue)."
+            )
+        if len(scfg.shots) >= 3 and scfg.color_lock is None:
+            warnings.append(
+                "Multi-shot sequence (>=3 shots) has no color_lock/shot_grade — "
+                "angles may drift in color/exposure across cuts."
+            )
     else:
         errors.append(f"Unsupported manifest kind '{resolved_kind}'. Expected: pose | shot | sequence")
 
@@ -429,6 +537,7 @@ def export_json_schema(kind: str) -> dict[str, Any]:
                             "position": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
                             "rotation_deg": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
                             "lock_feet_to_ground": {"oneOf": [{"type": "boolean"}, {"type": "string", "enum": ["pin", "clamp", "off"]}]},
+                            "cycle": {"oneOf": [{"type": "string", "enum": ["walk", "jog", "run", "sprint", "sneak"]}, {"type": "object"}]},
                             "joint_rotations": {"type": "object"},
                             "ik_targets": {"type": "object"},
                             "keyframes": {"type": "object", "additionalProperties": keyframe_list},

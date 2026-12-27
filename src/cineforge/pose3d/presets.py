@@ -6,8 +6,11 @@ from ..core.types import ValidationError
 
 # Euler rotation convention per joint: [rx_pitch, ry_yaw, rz_roll] in degrees
 # Character faces +Z, +Y up, +X is character's left (viewer's right), -X is character's right (viewer's left).
-# For limbs hanging along -Y:
-#   +rx swings forward (+Z), -rx swings backward (-Z)
+# For limbs hanging along -Y (Rx(rx) @ [0, -1, 0] = [0, -cos(rx), -sin(rx)]):
+#   -rx swings forward (+Z), +rx swings backward (-Z)
+#   Therefore: hip forward = -rx, natural knee bend backward = +rx,
+#              shoulder forward = -rx, natural elbow bend forward = -rx
+#   For trunk/spine pointing along +Y: +rx leans forward (+Z), -rx leans backward (-Z)
 #   For left arm (+X side): +rz abducts arm outward/upward, -rz adducts inward
 #   For right arm (-X side): -rz abducts arm outward/upward, +rz adducts inward
 POSE_PRESETS: dict[str, dict[str, list[float]]] = {

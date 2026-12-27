@@ -37,6 +37,7 @@ class QAReport:
     black_frames: int
     frozen_transitions: int
     clipped_highlight_pct: float
+    mean_frame_diff: float = 0.0
     alignment_drift: dict[str, dict[str, Any]] = field(default_factory=dict)
     audio_metrics: dict[str, Any] = field(default_factory=dict)
     light_direction_check: dict[str, Any] = field(default_factory=dict)
@@ -196,6 +197,7 @@ def inspect_video(
     sampled_bgrs: list[np.ndarray] = []
     black_frames = 0
     frozen_transitions = 0
+    frame_diffs: list[float] = []
     clip_pcts: list[float] = []
     prev_small: np.ndarray | None = None
 
@@ -214,6 +216,7 @@ def inspect_video(
         small = cv2.resize(frame, (160, 90), interpolation=cv2.INTER_AREA).astype(np.float32)
         if prev_small is not None:
             diff = float(np.mean(np.abs(small - prev_small)))
+            frame_diffs.append(diff)
             if diff < 0.08:
                 frozen_transitions += 1
         prev_small = small
@@ -244,6 +247,11 @@ def inspect_video(
         warnings.append(f"Detected {black_frames} near-black sampled frame(s)")
     if n_pick >= 4 and frozen_transitions == len(thumbs) - 1:
         warnings.append("All sampled frames appear static (zero inter-frame motion detected)")
+    elif n_pick >= 6 and frozen_transitions >= max(3, (len(thumbs) - 1) // 2):
+        warnings.append(
+            f"Excessive static holds detected ({frozen_transitions}/{max(1, len(thumbs) - 1)} transitions frozen); "
+            "check animation cadence or pose_map timeline."
+        )
     if pix_fmt != "yuv420p":
         warnings.append(f"Non-standard pixel format '{pix_fmt}' (recommended: yuv420p)")
 
@@ -327,6 +335,7 @@ def inspect_video(
         black_frames=black_frames,
         frozen_transitions=frozen_transitions,
         clipped_highlight_pct=round(float(np.mean(clip_pcts)) if clip_pcts else 0.0, 2),
+        mean_frame_diff=round(float(np.mean(frame_diffs)) if frame_diffs else 0.0, 3),
         alignment_drift=drift_summary,
         audio_metrics=audio_metrics_dict,
         light_direction_check=light_check,

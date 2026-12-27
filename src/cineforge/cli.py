@@ -95,14 +95,18 @@ def _cmd_sprite_align(args: argparse.Namespace) -> int:
         uniform_scale=not args.pose_matched_scale,
         ref_height_px=args.ref_height,
         clean_alpha=not args.no_clean_alpha,
+        ground_y=args.ground_y,
+        bg_image=args.bg,
     )
     payload = {
         "status": "ok",
         "out_dir": res.out_dir,
         "aligned_pose_map": res.aligned_pose_map_path,
         "pose_strip_qa": res.pose_strip_qa_path,
+        "ground_check_overlay": res.ground_check_overlay_path,
         "aligned_count": res.aligned_count,
         "uniform_scales": res.uniform_scales,
+        "max_grounded_drift_px": res.max_grounded_drift_px,
         "warnings": res.warnings,
     }
     print(json.dumps(payload, indent=2, ensure_ascii=False))
@@ -184,6 +188,8 @@ def _cmd_qa(args: argparse.Namespace) -> int:
         "duration_s": report.duration_s,
         "video_codec": report.video_codec,
         "has_audio": report.has_audio,
+        "frozen_transitions": report.frozen_transitions,
+        "mean_frame_diff": report.mean_frame_diff,
         "audio_metrics": report.audio_metrics,
         "light_direction_check": report.light_direction_check,
         "cut_continuity": report.cut_continuity,
@@ -196,6 +202,8 @@ def _cmd_qa(args: argparse.Namespace) -> int:
 def _cmd_validate(args: argparse.Namespace) -> int:
     rep = validate_manifest(args.manifest, kind=args.kind, check_assets=not args.no_assets)
     print(json.dumps(asdict(rep), indent=2, ensure_ascii=False))
+    if args.strict:
+        return 0 if rep.status == "pass" else 2
     return 0 if rep.status != "fail" else 2
 
 
@@ -276,12 +284,14 @@ def _cmd_presets(args: argparse.Namespace) -> int:
     from .cinema.color import COLOR_PRESETS
     from .cinema.motion import EASING_PRESETS
     from .pose3d.camera3d import CAMERA_PRESETS
+    from .pose3d.cycles import LOCOMOTION_CYCLES
     from .pose3d.skeleton import PROPORTION_PRESETS
 
     print(
         json.dumps(
             {
                 "pose_presets": sorted(POSE_PRESETS),
+                "locomotion_cycles": sorted(LOCOMOTION_CYCLES),
                 "camera_presets": sorted(CAMERA_PRESETS),
                 "proportion_presets": sorted(PROPORTION_PRESETS),
                 "color_presets": sorted(COLOR_PRESETS),
@@ -326,11 +336,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_anim.add_argument("--fps", type=int, default=12, help="Animatic frame rate (default: 12)")
     p_anim.set_defaults(func=_cmd_animatic)
 
-    p_align = sub.add_parser("sprite-align", help="Clean Native RGBA generated poses, align to pose_map.json with uniform scale, and render pose_strip_qa.png")
+    p_align = sub.add_parser("sprite-align", help="Clean Native RGBA generated poses, align to pose_map.json with uniform scale & ground_y lock, and render pose_strip_qa.png")
     p_align.add_argument("pose_map", help="Path to pose_map.json from cineforge pose-dedup")
     p_align.add_argument("--generated-dir", "-g", required=True, help="Directory containing generated Native RGBA <pose_id>.png files")
     p_align.add_argument("--out-dir", "-o", required=True, help="Output directory for aligned PNGs, pose_map_aligned.json & pose_strip_qa.png")
     p_align.add_argument("--ref-height", type=float, default=None, help="Optional explicit target height in px for tallest pose")
+    p_align.add_argument("--ground-y", type=float, default=None, help="Pixel-measured floor Y on bg_clean.png to lock grounded feet (preserves airborne jumps)")
+    p_align.add_argument("--bg", default=None, help="Optional bg_clean.png path to render ground_check_overlay.png visual contact QA")
     p_align.add_argument("--pose-matched-scale", action="store_true", help="Scale each pose to its pose3d projected height instead of single uniform sheet scale")
     p_align.add_argument("--no-clean-alpha", action="store_true", help="Skip connected-component alpha cleanup")
     p_align.set_defaults(func=_cmd_sprite_align)
@@ -360,10 +372,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_qa.add_argument("--cuts", nargs="*", type=float, default=None, help="Cut timestamps (seconds) to check cross-cut CIE-Lab color continuity")
     p_qa.set_defaults(func=_cmd_qa)
 
-    p_val = sub.add_parser("validate", help="Preflight validate a pose, shot, or sequence manifest (keys, curves, Native RGBA, paths)")
+    p_val = sub.add_parser("validate", help="Preflight validate a pose, shot, or sequence manifest (keys, curves, Native RGBA, paths, anti-slacking)")
     p_val.add_argument("manifest", help="Path to YAML/JSON manifest")
     p_val.add_argument("--kind", choices=["auto", "pose", "shot", "sequence"], default="auto", help="Manifest kind (default: auto)")
     p_val.add_argument("--no-assets", action="store_true", help="Skip checking asset files on disk")
+    p_val.add_argument("--strict", action="store_true", help="Fail (exit code 2) on ANY warning as well as error")
     p_val.set_defaults(func=_cmd_validate)
 
     p_sch = sub.add_parser("schema", help="Export machine-readable JSON Schema for pose, shot, sequence, or pose_map manifests")
@@ -374,7 +387,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("directory", help="Target directory to create")
     p_init.set_defaults(func=_cmd_init)
 
-    p_pre = sub.add_parser("presets", help="List all built-in pose, camera, proportion, color, easing, and audio presets")
+    p_pre = sub.add_parser("presets", help="List all built-in pose, locomotion cycle, camera, proportion, color, easing, and audio presets")
     p_pre.set_defaults(func=_cmd_presets)
 
     return parser
