@@ -55,6 +55,7 @@ class RenderShotResult:
     audio_diagnostics: AudioDiagnostics | None = None
     qa_report: QAReport | None = None
     framegen_synthesized_frames: int = 0
+    framegen_snapped_frames: int = 0
 
 
 class _PoseMapCharacterPlayer:
@@ -105,6 +106,7 @@ class _PoseMapCharacterPlayer:
 
         self._fg_cache: OrderedDict[tuple[Any, ...], tuple[np.ndarray, np.ndarray, np.ndarray]] = OrderedDict()
         self.synthesized_frames: int = 0
+        self.snapped_frames: int = 0
         self.cache_hits: int = 0
         self._inferred_brackets: dict[int, dict[str, Any]] = {}
         self._sample_first_frame: dict[int, dict[str, Any]] = {}
@@ -312,6 +314,8 @@ class _PoseMapCharacterPlayer:
                 if len(self._fg_cache) > self._fg_cfg.cache_size:
                     self._fg_cache.popitem(last=False)
                 self.synthesized_frames += 1
+                if res.snapped:
+                    self.snapped_frames += 1
 
             dx = cur_cx - ref_cx_a + offset_x
             dy = target_fy - ref_fy_a
@@ -341,6 +345,8 @@ class _PoseMapCharacterPlayer:
             config=self._fg_cfg,
         )
         self.synthesized_frames += 1
+        if res.snapped:
+            self.snapped_frames += 1
         return (
             res.rgba,
             res.depth_map if res.depth_map is not None else da_s,
@@ -917,6 +923,9 @@ def render_shot(
     total_fg_synth = sum(
         int(getattr(ctrl, "synthesized_frames", 0)) for mode, ctrl, _, _, _ in char_entries if mode == "pose_map"
     )
+    total_fg_snapped = sum(
+        int(getattr(ctrl, "snapped_frames", 0)) for mode, ctrl, _, _, _ in char_entries if mode == "pose_map"
+    )
     return RenderShotResult(
         output_mp4=str(out_path),
         total_frames=total_frames,
@@ -928,4 +937,5 @@ def render_shot(
         audio_diagnostics=audio_diag,
         qa_report=qa_report,
         framegen_synthesized_frames=total_fg_synth,
+        framegen_snapped_frames=total_fg_snapped,
     )

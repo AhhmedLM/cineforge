@@ -566,8 +566,131 @@ def test_video_framegen_12_to_24fps_scene_cut_and_cli(tmp_path: Path, capsys) ->
     assert vid_payload["output_frames"] == 24
     assert vid_payload["detected_cuts"] == 1
 
-    # CLI smoke test: cineforge presets lists framegen_presets & cadences
+    # CLI smoke test: cineforge framegen with anti-ghost & hard-snap flags
+    rc_ag = cli_main([
+        "framegen",
+        "--a", str(a_png),
+        "--b", str(b_png),
+        "--out-dir", str(tmp_path / "pair_ag"),
+        "--steps", "1",
+        "--preset", "fast",
+        "--blend-mode", "single_warp",
+        "--hard-snap-mode", "nearest_warped",
+        "--hard-snap-occlusion", "0.35",
+        "--hard-snap-iou", "0.65",
+    ])
+    assert rc_ag == 0
+    ag_payload = json.loads(capsys.readouterr().out)
+    assert ag_payload["blend_mode"] == "single_warp"
+    assert ag_payload["hard_snap_mode"] == "nearest_warped"
+    assert "snapped" in ag_payload["outputs"][0]
+    assert "warped_iou" in ag_payload["outputs"][0]
+
+    # CLI smoke test: cineforge presets lists framegen_presets, cadences, blend & hard-snap modes
     assert cli_main(["presets"]) == 0
     pre_payload = json.loads(capsys.readouterr().out)
     assert set(pre_payload["framegen_presets"]) == {"fast", "balanced", "quality", "aggressive"}
     assert pre_payload["framegen_cadences"] == ["auto", "ones", "twos"]
+    assert pre_payload["framegen_blend_modes"] == ["anti_ghost", "single_warp", "smooth"]
+    assert pre_payload["framegen_hard_snap_modes"] == ["nearest", "nearest_warped", "off"]
+
+
+def test_anti_ghost_single_warp_and_hard_snap_fallback() -> None:
+    # 1. Config validation for new anti-ghost / hard-snap fields
+    with pytest.raises(ValidationError):
+        FrameGenConfig.from_dict({"blend_mode": "invalid_blend"})
+    with pytest.raises(ValidationError):
+        FrameGenConfig.from_dict({"hard_snap_mode": "invalid_snap"})
+    with pytest.raises(ValidationError):
+        FrameGenConfig.from_dict({"anti_ghost_strength": 1.5})
+    with pytest.raises(ValidationError):
+        FrameGenConfig.from_dict({"hard_snap_iou": -0.1})
+
+    # 2. Local Winner-Takes-All Anti-Ghosting: eliminates double hands even when misaligned
+    h, w = 160, 220
+    sp_a = np.zeros((h, w, 4), dtype=np.uint8)
+    sp_b = np.zeros((h, w, 4), dtype=np.uint8)
+    # Shared opaque torso (ensures high IoU so global hard-snap doesn't fire; tests local anti-ghosting!)
+    cv2.rectangle(sp_a, (80, 35), (140, 140), (160, 110, 80, 255), -1)
+    cv2.rectangle(sp_b, (80, 35), (140, 140), (160, 110, 80, 255), -1)
+    # Misaligned protruding hand: left side in A, right side in B
+    cv2.rectangle(sp_a, (36, 70), (62, 92), (80, 200, 240, 255), -1)
+    cv2.rectangle(sp_b, (158, 70), (184, 92), (80, 200, 240, 255), -1)
+
+    smooth_cfg = FrameGenConfig.from_dict({
+        "enabled": True,
+        "blend_mode": "smooth",
+        "use_optical_flow": False,
+        "hard_snap_mode": "off",
+    })
+    ag_cfg = FrameGenConfig.from_dict({
+        "enabled": True,
+        "blend_mode": "anti_ghost",
+        "anti_ghost_strength": 0.9,
+        "use_optical_flow": False,
+        "hard_snap_mode": "off",
+    })
+
+    # Classic smooth blend produces translucent double hands on BOTH sides
+    res_smooth = interpolate_rgba_pair(sp_a, sp_b, 0.35, config=smooth_cfg)
+    assert int(np.mean(res_smooth.rgba[75:87, 42:56, 3])) > 100
+    assert int(np.mean(res_smooth.rgba[75:87, 164:178, 3])) > 50  # ghost right hand!
+
+    # Anti-ghost at t=0.35 (closer to A): keeps left hand 100% crisp, ERASES ghost right hand!
+    res_ag_a = interpolate_rgba_pair(sp_a, sp_b, 0.35, config=ag_cfg)
+    assert res_ag_a.snapped is False
+    assert int(np.mean(res_ag_a.rgba[75:87, 42:56, 3])) >= 250
+    assert int(np.max(res_ag_a.rgba[75:87, 164:178, 3])) == 0
+
+    # Anti-ghost at t=0.65 (closer to B): keeps right hand 100% crisp, ERASES ghost left hand!
+    res_ag_b = interpolate_rgba_pair(sp_a, sp_b, 0.65, config=ag_cfg)
+    assert int(np.max(res_ag_b.rgba[75:87, 42:56, 3])) == 0
+    assert int(np.mean(res_ag_b.rgba[75:87, 164:178, 3])) >= 250
+
+    # 3. Single-warp mode: smoothly warps ONLY nearest frame with matched depth/normal (zero ghosting possible)
+    art_a, ja = _draw_articulated_sprite(320, 180, arm_angle_deg=45.0, leg_stride_px=-12.0)
+    art_b, jb = _draw_articulated_sprite(320, 180, arm_angle_deg=-30.0, leg_stride_px=12.0)
+    da, na = estimate_character_maps(art_a)
+    db, nb = estimate_character_maps(art_b)
+    sw_cfg = FrameGenConfig.from_dict({"enabled": True, "preset": "fast", "blend_mode": "single_warp", "hard_snap_mode": "off"})
+    res_sw = interpolate_rgba_pair(
+        art_a, art_b, 0.35, joints_a=ja, joints_b=jb, depth_a=da, depth_b=db, normal_a=na, normal_b=nb, config=sw_cfg
+    )
+    assert res_sw.snapped is False
+    assert res_sw.used_skeleton_warp is True
+    assert not np.array_equal(res_sw.rgba, art_a)  # genuinely warped toward target t!
+    assert res_sw.depth_map is not None and res_sw.normal_map is not None
+
+    # 4. Global Hard-Snap Fallback: severe silhouette mismatch (disjoint flip -> warped_iou ~ 0)
+    flip_a = np.zeros((160, 240, 4), dtype=np.uint8)
+    flip_b = np.zeros((160, 240, 4), dtype=np.uint8)
+    cv2.rectangle(flip_a, (20, 40), (70, 130), (200, 120, 70, 255), -1)
+    cv2.rectangle(flip_b, (170, 40), (220, 130), (70, 140, 220, 255), -1)
+    fda, fna = estimate_character_maps(flip_a)
+    fdb, fnb = estimate_character_maps(flip_b)
+
+    snap_near_cfg = FrameGenConfig.from_dict({
+        "enabled": True,
+        "preset": "fast",
+        "hard_snap_mode": "nearest",
+        "hard_snap_iou": 0.65,
+    })
+    snap_a = interpolate_rgba_pair(flip_a, flip_b, 0.30, depth_a=fda, depth_b=fdb, normal_a=fna, normal_b=fnb, config=snap_near_cfg)
+    snap_b = interpolate_rgba_pair(flip_a, flip_b, 0.70, depth_a=fda, depth_b=fdb, normal_a=fna, normal_b=fnb, config=snap_near_cfg)
+    assert snap_a.snapped is True and snap_a.warped_iou < 0.65
+    assert np.array_equal(snap_a.rgba, flip_a)
+    assert snap_a.depth_map is not None and np.array_equal(snap_a.depth_map, fda)
+    assert snap_b.snapped is True
+    assert np.array_equal(snap_b.rgba, flip_b)
+
+    snap_warp_cfg = FrameGenConfig.from_dict({
+        "enabled": True,
+        "preset": "fast",
+        "hard_snap_mode": "nearest_warped",
+        "hard_snap_iou": 0.65,
+    })
+    snap_w = interpolate_rgba_pair(flip_a, flip_b, 0.30, config=snap_warp_cfg)
+    assert snap_w.snapped is True
+    # Only the left side (warped A) should have pixels; right side (B) is completely absent!
+    assert int(np.max(snap_w.rgba[45:125, 175:215, 3])) == 0
+

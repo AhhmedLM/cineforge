@@ -131,7 +131,7 @@ cineforge pose-dedup pose_timeline.yaml --out-dir work/dedup --threshold 0.13 --
 ```
 - **HARD GATE**: Read the JSON output `unique_pose_counts`.
   - In standard mode (`--framegen` off): for ANY run/walk/jog/sprint/sneak character, **`unique_pose_counts[char] >= 8`**!
-  - In algorithmic FrameGen mode (`--framegen` on): Douglas-Peucker keeps Contact Locks, foot landings, reversals, and view turns (`>= 4` key poses for `>= 1.2s` locomotion), while synthesizing smooth `12fps` (`cadence: twos`) or `24fps` (`cadence: ones`) inbetweens with matched Depth/Normal maps and pixel-locked `ground_y`. **NEVER drop below 4 key poses on moving action!**
+  - In algorithmic FrameGen mode (`--framegen` on): Douglas-Peucker keeps Contact Locks, foot landings, reversals, and view turns (`>= 4` key poses for `>= 1.2s` locomotion), while synthesizing smooth `12fps` (`cadence: twos`) or `24fps` (`cadence: ones`) inbetweens with matched Depth/Normal maps, pixel-locked `ground_y`, local **Anti-Ghosting** (`blend_mode: anti_ghost | single_warp`), and automatic **Hard-Snap Fallback** (`hard_snap_mode: nearest | nearest_warped`) when occlusion is high or `warped_iou` drops. **NEVER drop below 4 key poses on moving action!**
   - If below budget: lower `--threshold` (e.g. `0.10` or `0.11`) or switch `--framegen-preset quality`. **NEVER proceed with lazy 2–3 pose cycles!**
 
 ### Step B5: Generate EVERY Unique Pose as Native RGBA PNG & Align With `--ground-y --bg`

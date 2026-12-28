@@ -75,6 +75,8 @@ class InterpolatedLayerResult:
     used_optical_flow: bool
     mean_flow_px: float
     occlusion_ratio: float
+    snapped: bool = False
+    warped_iou: float = 1.0
 
 
 def _tps_kernel(r2: np.ndarray) -> np.ndarray:
@@ -457,6 +459,17 @@ def _compose_tps_and_lookup(
     return (lookup_x + sampled_dx).astype(np.float32), (lookup_y + sampled_dy).astype(np.float32)
 
 
+def _compute_warped_iou(alpha_a: np.ndarray, alpha_b: np.ndarray, thresh: float = 0.25) -> float:
+    """Compute foreground silhouette IoU between two warped alpha masks in [0, 1]."""
+    ma = alpha_a > float(thresh)
+    mb = alpha_b > float(thresh)
+    union = int(np.count_nonzero(ma | mb))
+    if union == 0:
+        return 1.0
+    inter = int(np.count_nonzero(ma & mb))
+    return float(inter) / float(union)
+
+
 def _compute_blend_weights(
     t: float,
     occ_a: np.ndarray,
@@ -467,38 +480,90 @@ def _compute_blend_weights(
     alpha_b: np.ndarray,
     occlusion_aware: bool,
     occ_sigma: float,
+    *,
+    rgb_a: np.ndarray | None = None,
+    rgb_b: np.ndarray | None = None,
+    blend_mode: str = "anti_ghost",
+    anti_ghost_strength: float = 0.85,
+    photometric_threshold: float = 28.0,
 ) -> tuple[np.ndarray, np.ndarray, float]:
-    """Compute per-pixel occlusion-aware blend weights (w_a, w_b) with w_a + w_b == 1."""
-    if not occlusion_aware:
-        wb = np.full_like(alpha_a, float(t), dtype=np.float32)
-        return (1.0 - wb), wb, 0.0
-
+    """
+    Compute per-pixel blend weights `(w_a, w_b)` with `w_a + w_b == 1` and foreground `occlusion_ratio`:
+      - `single_warp`: crisp single-source nearest frame (zero double-exposure possible).
+      - `anti_ghost`: local Winner-Takes-All suppression whenever alpha silhouettes, lineart/color
+        (`photometric_threshold`), or forward-backward flow disagree — eliminates double hands/limbs!
+      - `smooth`: classic occlusion-aware soft cross-blend.
+    """
     sig = max(0.5, float(occ_sigma))
-    rel_a = np.exp(-occ_a / sig) * (0.25 + 0.75 * cov_a)
-    rel_b = np.exp(-occ_b / sig) * (0.25 + 0.75 * cov_b)
-
-    # Boost the sprite that actually has alpha support where the other is empty due to disocclusion
     a_has = alpha_a > 0.06
     b_has = alpha_b > 0.06
-    only_a = a_has & (~b_has)
-    only_b = b_has & (~a_has)
-
-    num_a = (1.0 - float(t)) * rel_a
-    num_b = float(t) * rel_b
-
-    # Slightly favor present silhouette in strong disocclusion zones while keeping smooth fade-in
-    num_a = np.where(only_a & (occ_b > sig * 0.8), num_a * 1.8 + 0.08 * (1.0 - float(t)), num_a)
-    num_b = np.where(only_b & (occ_a > sig * 0.8), num_b * 1.8 + 0.08 * float(t), num_b)
-
-    denom = np.maximum(num_a + num_b, 1e-6)
-    wb = np.clip(num_b / denom, 0.0, 1.0).astype(np.float32)
-    wa = (1.0 - wb).astype(np.float32)
-
     fg_union = a_has | b_has
     if np.any(fg_union):
         occ_ratio = float(np.mean((np.maximum(occ_a, occ_b) > sig)[fg_union]))
     else:
         occ_ratio = 0.0
+
+    mode = blend_mode.strip().lower()
+    nearest_b = 0.0 if float(t) < 0.5 else 1.0
+
+    if mode == "single_warp":
+        wb = np.full_like(alpha_a, nearest_b, dtype=np.float32)
+        return (1.0 - wb).astype(np.float32), wb, occ_ratio
+
+    if not occlusion_aware:
+        wb = np.full_like(alpha_a, float(t), dtype=np.float32)
+    else:
+        rel_a = np.exp(-occ_a / sig) * (0.25 + 0.75 * cov_a)
+        rel_b = np.exp(-occ_b / sig) * (0.25 + 0.75 * cov_b)
+        num_a = (1.0 - float(t)) * rel_a
+        num_b = float(t) * rel_b
+
+        if mode == "smooth":
+            only_a = a_has & (~b_has)
+            only_b = b_has & (~a_has)
+            num_a = np.where(only_a & (occ_b > sig * 0.8), num_a * 1.8 + 0.08 * (1.0 - float(t)), num_a)
+            num_b = np.where(only_b & (occ_a > sig * 0.8), num_b * 1.8 + 0.08 * float(t), num_b)
+
+        denom = np.maximum(num_a + num_b, 1e-6)
+        wb = np.clip(num_b / denom, 0.0, 1.0).astype(np.float32)
+
+    if mode == "anti_ghost" and float(anti_ghost_strength) > 0.0:
+        # 1. Silhouette mismatch: limb present in only one warped sprite -> never draw both!
+        alpha_mismatch = np.clip((np.abs(alpha_a - alpha_b) - 0.12) / 0.38, 0.0, 1.0)
+
+        # 2. Photometric / lineart disagreement in overlapping pixels
+        if rgb_a is not None and rgb_b is not None:
+            color_err = np.mean(np.abs(rgb_a - rgb_b), axis=-1)
+            p_thr = max(4.0, float(photometric_threshold))
+            photo_mismatch = np.clip((color_err - p_thr * 0.55) / (p_thr * 0.85), 0.0, 1.0)
+            photo_mismatch = np.where(a_has & b_has, photo_mismatch, 0.0)
+        else:
+            photo_mismatch = np.zeros_like(alpha_a, dtype=np.float32)
+
+        # 3. Forward-backward flow occlusion disagreement
+        occ_mismatch = np.clip((np.maximum(occ_a, occ_b) - sig * 0.75) / (sig * 0.90), 0.0, 1.0)
+        disagree = np.maximum(np.maximum(alpha_mismatch, photo_mismatch), occ_mismatch)
+
+        # Winner selection:
+        # - In silhouette mismatch regions, snap strictly to nearest keyframe so only ONE limb renders.
+        # - In overlapping regions with strongly asymmetric flow reliability, pick the reliable side.
+        wb_win = np.full_like(alpha_a, nearest_b, dtype=np.float32)
+        both_fg = a_has & b_has
+        a_much_cleaner = both_fg & ((occ_b - occ_a) > sig * 0.65) & (occ_a < sig * 0.85)
+        b_much_cleaner = both_fg & ((occ_a - occ_b) > sig * 0.65) & (occ_b < sig * 0.85)
+        wb_win = np.where(a_much_cleaner, 0.0, wb_win)
+        wb_win = np.where(b_much_cleaner, 1.0, wb_win)
+
+        snap_mix = np.clip(disagree * float(anti_ghost_strength) * 1.25, 0.0, 1.0).astype(np.float32)
+        wb_hard = wb * (1.0 - snap_mix) + wb_win * snap_mix
+
+        # Tiny 3x3 feather prevents jagged transitions along internal cut boundaries without reintroducing ghosts
+        wb = np.clip(cv2.GaussianBlur(wb_hard.astype(np.float32), (3, 3), 0), 0.0, 1.0)
+        # Keep pure silhouette-only ghost regions completely clean (0 or 1)
+        pure_mismatch = (alpha_mismatch > 0.85) & (snap_mix > 0.92)
+        wb = np.where(pure_mismatch, wb_win, wb).astype(np.float32)
+
+    wa = (1.0 - wb).astype(np.float32)
     return wa, wb, occ_ratio
 
 
@@ -745,15 +810,56 @@ def interpolate_rgba_pair(
     warped_a = _remap_rgba_premul(sub_a, final_map_a_x, final_map_a_y, interp=cv2.INTER_CUBIC)
     warped_b = _remap_rgba_premul(sub_b, final_map_b_x, final_map_b_y, interp=cv2.INTER_CUBIC)
 
-    # 5. Stage 4 — Occlusion-Aware Premultiplied Alpha Blending + Anti-Ghost Edge Crispness
+    # 5. Stage 4 — Anti-Ghost Blending + Optional Hard-Snap Fallback
     af = warped_a.astype(np.float32)
     bf = warped_b.astype(np.float32)
     aa = af[:, :, 3] * (1.0 / 255.0)
     ab = bf[:, :, 3] * (1.0 / 255.0)
+    warped_iou = _compute_warped_iou(aa, ab)
 
     wa, wb, occ_ratio = _compute_blend_weights(
-        t_clamped, occ_a, occ_b, cov_a, cov_b, aa, ab, cfg.occlusion_aware, cfg.occlusion_sigma
+        t_clamped,
+        occ_a,
+        occ_b,
+        cov_a,
+        cov_b,
+        aa,
+        ab,
+        cfg.occlusion_aware,
+        cfg.occlusion_sigma,
+        rgb_a=af[:, :, :3],
+        rgb_b=bf[:, :, :3],
+        blend_mode=cfg.blend_mode,
+        anti_ghost_strength=cfg.anti_ghost_strength,
+        photometric_threshold=cfg.photometric_threshold,
     )
+
+    snapped = False
+    occ_trip = 0.0 < float(cfg.hard_snap_occlusion) < 1.0 and occ_ratio > float(cfg.hard_snap_occlusion)
+    iou_trip = float(cfg.hard_snap_iou) > 0.0 and warped_iou < float(cfg.hard_snap_iou)
+    if cfg.hard_snap_mode != "off" and (occ_trip or iou_trip):
+        pick_a = t_clamped < 0.5
+        snapped = True
+        if cfg.hard_snap_mode == "nearest":
+            return InterpolatedLayerResult(
+                rgba=rgba_a.copy() if pick_a else rgba_b.copy(),
+                depth_map=(depth_a.copy() if depth_a is not None else None)
+                if pick_a
+                else (depth_b.copy() if depth_b is not None else None),
+                normal_map=(normal_a.copy() if normal_a is not None else None)
+                if pick_a
+                else (normal_b.copy() if normal_b is not None else None),
+                t=t_clamped,
+                used_skeleton_warp=used_skel,
+                used_optical_flow=used_flow,
+                mean_flow_px=round(mean_flow_px, 3),
+                occlusion_ratio=round(occ_ratio, 4),
+                snapped=True,
+                warped_iou=round(warped_iou, 4),
+            )
+        # nearest_warped: keep smooth warped motion of the closer sprite with zero double exposure
+        wa = np.ones((rh, rw), dtype=np.float32) if pick_a else np.zeros((rh, rw), dtype=np.float32)
+        wb = (1.0 - wa).astype(np.float32)
 
     premul_a = af[:, :, :3] * aa[:, :, None]
     premul_b = bf[:, :, :3] * ab[:, :, None]
@@ -761,7 +867,7 @@ def interpolate_rgba_pair(
     alpha_out = np.clip(aa * wa + ab * wb, 0.0, 1.0)
 
     # Subtle alpha fringe sharpening prevents washed-out semi-transparent anime outlines
-    if cfg.lineart_sharpen > 0.0:
+    if cfg.lineart_sharpen > 0.0 and cfg.blend_mode != "single_warp" and not snapped:
         s = float(cfg.lineart_sharpen)
         tight = np.clip((alpha_out - 0.5) * (1.0 + s * 1.4) + 0.5, 0.0, 1.0)
         blend_sharp = np.where((alpha_out > 0.04) & (alpha_out < 0.96), (1.0 - s * 0.6) * alpha_out + (s * 0.6) * tight, alpha_out)
@@ -813,6 +919,8 @@ def interpolate_rgba_pair(
         used_optical_flow=used_flow,
         mean_flow_px=round(mean_flow_px, 3),
         occlusion_ratio=round(occ_ratio, 4),
+        snapped=snapped,
+        warped_iou=round(warped_iou, 4),
     )
 
 
@@ -825,8 +933,8 @@ def interpolate_bgr_pair(
 ) -> np.ndarray:
     """
     Pure-algorithmic BGR full-frame interpolation (12fps -> 24fps or slow-motion) using
-    bidirectional DIS Optical Flow, vectorized midpoint forward-splatting, and occlusion-aware
-    forward-backward consistency blending.
+    bidirectional DIS Optical Flow, vectorized midpoint forward-splatting, anti-ghost
+    photometric winner-takes-all blending, and optional hard-snap fallback on high occlusion.
     """
     cfg = config or FrameGenConfig(enabled=True)
     t_clamped = float(np.clip(t, 0.0, 1.0))
@@ -852,9 +960,31 @@ def interpolate_bgr_pair(
     warped_a = cv2.remap(bgr_a, map_a_x, map_a_y, interpolation=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
     warped_b = cv2.remap(bgr_b, map_b_x, map_b_y, interpolation=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
 
+    af = warped_a.astype(np.float32)
+    bf = warped_b.astype(np.float32)
     ones = np.ones((h, w), dtype=np.float32)
-    wa, wb, _ = _compute_blend_weights(
-        t_clamped, occ_a, occ_b, cov_a, cov_b, ones, ones, cfg.occlusion_aware, cfg.occlusion_sigma
+    wa, wb, occ_ratio = _compute_blend_weights(
+        t_clamped,
+        occ_a,
+        occ_b,
+        cov_a,
+        cov_b,
+        ones,
+        ones,
+        cfg.occlusion_aware,
+        cfg.occlusion_sigma,
+        rgb_a=af,
+        rgb_b=bf,
+        blend_mode=cfg.blend_mode,
+        anti_ghost_strength=cfg.anti_ghost_strength,
+        photometric_threshold=cfg.photometric_threshold,
     )
-    blended = warped_a.astype(np.float32) * wa[:, :, None] + warped_b.astype(np.float32) * wb[:, :, None]
+
+    if cfg.hard_snap_mode != "off" and 0.0 < float(cfg.hard_snap_occlusion) < 1.0 and occ_ratio > float(cfg.hard_snap_occlusion):
+        pick_a = t_clamped < 0.5
+        if cfg.hard_snap_mode == "nearest":
+            return bgr_a.copy() if pick_a else bgr_b.copy()
+        return warped_a if pick_a else warped_b
+
+    blended = af * wa[:, :, None] + bf * wb[:, :, None]
     return np.clip(blended, 0.0, 255.0).astype(np.uint8)

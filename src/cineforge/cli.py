@@ -81,7 +81,17 @@ def _cmd_pose_dedup(args: argparse.Namespace) -> int:
 def _cmd_framegen(args: argparse.Namespace) -> int:
     import cv2
 
-    fg_cfg = FrameGenConfig.from_dict({"enabled": True, "preset": args.preset})
+    fg_dict: dict[str, object] = {
+        "enabled": True,
+        "preset": args.preset,
+        "blend_mode": args.blend_mode,
+        "hard_snap_mode": args.hard_snap_mode,
+    }
+    if args.hard_snap_occlusion is not None:
+        fg_dict["hard_snap_occlusion"] = args.hard_snap_occlusion
+    if args.hard_snap_iou is not None:
+        fg_dict["hard_snap_iou"] = args.hard_snap_iou
+    fg_cfg = FrameGenConfig.from_dict(fg_dict)
 
     if args.video:
         if not args.out:
@@ -140,6 +150,8 @@ def _cmd_framegen(args: argparse.Namespace) -> int:
                     "used_skeleton_warp": ires.used_skeleton_warp,
                     "mean_flow_px": ires.mean_flow_px,
                     "occlusion_ratio": ires.occlusion_ratio,
+                    "warped_iou": ires.warped_iou,
+                    "snapped": ires.snapped,
                 }
             )
         else:
@@ -155,6 +167,8 @@ def _cmd_framegen(args: argparse.Namespace) -> int:
                 "status": "ok",
                 "mode": "rgba_pair" if is_rgba else "bgr_pair",
                 "preset": args.preset,
+                "blend_mode": args.blend_mode,
+                "hard_snap_mode": args.hard_snap_mode,
                 "steps": steps,
                 "outputs": saved,
             },
@@ -244,6 +258,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
         "fps": res.fps,
         "has_audio": res.has_audio,
         "framegen_synthesized_frames": res.framegen_synthesized_frames,
+        "framegen_snapped_frames": res.framegen_snapped_frames,
         "audio_diagnostics": asdict(res.audio_diagnostics) if res.audio_diagnostics else None,
         "qa_status": res.qa_report.status if res.qa_report else None,
         "contact_sheet": res.qa_report.contact_sheet_path if res.qa_report else None,
@@ -402,6 +417,8 @@ def _cmd_presets(args: argparse.Namespace) -> int:
                 "loudnorm_modes": ["two_pass", "single_pass", "off"],
                 "framegen_presets": sorted(FRAMEGEN_PRESETS),
                 "framegen_cadences": ["auto", "ones", "twos"],
+                "framegen_blend_modes": ["anti_ghost", "single_warp", "smooth"],
+                "framegen_hard_snap_modes": ["nearest", "nearest_warped", "off"],
             },
             indent=2,
         )
@@ -446,6 +463,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_fg.add_argument("--target-fps", type=float, default=None, help="Target output FPS for video mode (e.g. 24)")
     p_fg.add_argument("--slowmo", type=float, default=1.0, help="Slow-motion time stretch factor for video mode (default: 1.0)")
     p_fg.add_argument("--preset", choices=sorted(FRAMEGEN_PRESETS), default="balanced", help="Algorithmic quality preset (default: balanced)")
+    p_fg.add_argument("--blend-mode", choices=["anti_ghost", "single_warp", "smooth"], default="anti_ghost", help="Blending strategy: anti_ghost (default), single_warp (zero double-exposure), or smooth")
+    p_fg.add_argument("--hard-snap-mode", choices=["nearest", "nearest_warped", "off"], default="nearest", help="Fallback when occlusion is high or silhouette IoU drops (default: nearest)")
+    p_fg.add_argument("--hard-snap-occlusion", type=float, default=None, help="Occlusion ratio threshold in (0,1) triggering hard-snap fallback (default: 0.35)")
+    p_fg.add_argument("--hard-snap-iou", type=float, default=None, help="Minimum warped silhouette IoU in [0,1] before hard-snap fallback (default: 0.65)")
     p_fg.add_argument("--cut-threshold", type=float, default=0.36, help="Scene-cut detection sensitivity for video mode (default: 0.36)")
     p_fg.add_argument("--crf", type=int, default=15, help="H.264 CRF quality for video mode (default: 15)")
     p_fg.add_argument("--enc-preset", default="medium", help="FFmpeg x264 encoding preset (default: medium)")
